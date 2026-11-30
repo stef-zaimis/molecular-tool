@@ -81,6 +81,20 @@ export const HELP_TEXT = {
     'size that yields results at or above the minimum; if it reaches this limit without ' +
     'stopping, it can be continued from the next size up.',
 
+  /* ---- Refinement (Stage 2) ---- */
+
+  refineGap:
+    'Searches every subset of this many unique diagnostic sites for the one whose ' +
+    'worst-case (maximum) similarity to any comparison sequence is lowest. Every ' +
+    'combination is evaluated; nothing is sampled. Uses the primary diagnosis as it is ' +
+    'and writes its own report and workbook.',
+
+  refineAverage:
+    'Searches every subset of this many unique diagnostic sites for the one whose ' +
+    'average similarity to the comparison sequences is lowest. Every combination is ' +
+    'evaluated; nothing is sampled. When Gap uses the same number of sites, both are ' +
+    'computed in one pass.',
+
   /**
    * Project-backed focal sets resolve a search to COMPLETE headers once, and
    * membership afterwards is exact. The colours describe where each exact

@@ -1,0 +1,1047 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sequence Subset Finder</title>
+<!--
+  Sequence Subset Finder — standalone auxiliary utility for the Molecular Diagnosis project.
+
+  Open this file directly in a browser. Everything runs locally; nothing is uploaded.
+
+  The grouping algorithm mirrors group_sequence_subsets() in
+  molecular_diagnosis/sequence_subsets.py:
+    1. Remove "-" from every sequence (comparison is on ungapped sequences only).
+    2. Sort by descending ungapped length, then by header (then by file position,
+       so records with duplicate headers stay distinct and the order is deterministic).
+    3. Walk that order. Each sequence joins the FIRST existing group whose
+       representative contains it as a contiguous substring; otherwise it starts a
+       new group and becomes that group's representative.
+  Because representatives are created longest-first, the representative of each
+  group is its longest ungapped sequence.
+-->
+<style>
+  /* Dark theme only, regardless of OS/browser preference. */
+  :root {
+    color-scheme: dark; /* native controls (checkboxes, scrollbars, dialog) use dark styling */
+    --bg: #16191d;
+    --panel: #1f2328;
+    --border: #363c44;
+    --text: #e3e6ea;
+    --muted: #9aa3ad;
+    --accent: #5a9bd0;
+    --accent-hover: #74aedb;
+    --accent-text: #0f1418;
+    --drop-bg: #1a1e22;
+    --drop-active: #23303b;
+    --error-bg: #3a1f1f;
+    --error-border: #7a3a3a;
+    --error-text: #f3b4b4;
+    --warn-bg: #362e17;
+    --warn-border: #6e5c26;
+    --warn-text: #ecd49a;
+    --group-row: #262b31;
+    --group-sep: #BEC9CB;
+    --mono: ui-monospace, "Cascadia Mono", Consolas, "SF Mono", Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  }
+  main { max-width: 1120px; margin: 0 auto; padding: 32px 16px 48px; }
+  h1 { font-size: 22px; margin: 0 0 6px; font-weight: 600; }
+  .intro { color: var(--muted); margin: 0 0 20px; }
+  .intro p { margin: 0 0 6px; }
+  code { font-family: var(--mono); font-size: 12.5px; }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 18px;
+    margin-bottom: 16px;
+  }
+  .panel h2 { font-size: 15px; margin: 0 0 12px; font-weight: 600; }
+
+  .dropzone {
+    display: block;
+    border: 2px dashed var(--border);
+    border-radius: 6px;
+    background: var(--drop-bg);
+    padding: 26px 16px;
+    text-align: center;
+    cursor: pointer;
+    transition: background .12s, border-color .12s;
+  }
+  .dropzone:hover, .dropzone.active { background: var(--drop-active); border-color: var(--accent); }
+  .dropzone:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .dropzone input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .dropzone .hint { color: var(--muted); font-size: 13px; }
+  .file-name { margin-top: 8px; font-weight: 600; word-break: break-all; }
+
+  .actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 14px; }
+  button {
+    font: inherit;
+    padding: 8px 18px;
+    border-radius: 5px;
+    border: 1px solid var(--accent);
+    background: var(--accent);
+    color: var(--accent-text);
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+  button.secondary { background: transparent; color: var(--accent); }
+  button.secondary:hover:not(:disabled) { background: var(--drop-active); }
+  button:disabled { opacity: .45; cursor: default; }
+
+  .message { border-radius: 5px; padding: 10px 12px; margin-top: 14px; white-space: pre-wrap; }
+  .message.error { background: var(--error-bg); border: 1px solid var(--error-border); color: var(--error-text); }
+  .message.warning { background: var(--warn-bg); border: 1px solid var(--warn-border); color: var(--warn-text); }
+
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 14px; }
+  .stat { border: 1px solid var(--border); border-radius: 5px; padding: 8px 10px; }
+  .stat .value { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .stat .label { color: var(--muted); font-size: 12px; }
+
+  .table-wrap { max-height: 540px; overflow: auto; border: 1px solid var(--border); border-radius: 5px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 5px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { position: sticky; top: 0; background: var(--panel); font-weight: 600; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  td.hdr { word-break: break-all; }
+  tr.group-row td { background: var(--group-row); font-weight: 600; }
+  /* Stronger line at the top of every group row. */
+  tr.group-row td {
+    box-shadow: inset 0 1px 0 var(--group-sep);
+  }
+  .hidden { display: none !important; }
+  .footnote { color: var(--muted); font-size: 12px; margin-top: 10px; }
+
+  /* Hierarchy in the results table */
+  /* Fixed column widths keep columns aligned and stop them shifting as rows are shown or hidden. */
+  table.results { table-layout: fixed; min-width: 640px; }
+  col.c-num { width: 72px; }
+  col.c-hdr { width: 46%; }
+  col.c-len { width: 124px; }
+  /* The Header column is the tree column: it carries the indentation and the disclosure arrow. */
+  td.hdr { overflow-wrap: anywhere; --indent: 14px; }
+  .tree { display: flex; align-items: flex-start; gap: 4px; padding-left: calc(var(--depth, 0) * var(--indent)); }
+  .tree .text { min-width: 0; }
+  .status-cell { display: flex; align-items: flex-start; gap: 4px; }
+  .status-cell .sym { flex: none; width: 1.1em; text-align: center; }
+  button.twisty, .twisty-spacer { flex: none; width: 18px; height: 20px; }
+  button.twisty {
+    padding: 0; border: 0; border-radius: 3px;
+    background: transparent; color: var(--muted);
+    font-size: 10px; line-height: 20px; text-align: center;
+  }
+  button.twisty::before { content: "\25B6"; display: inline-block; transition: transform .1s; }
+  button.twisty[aria-expanded="true"]::before { transform: rotate(90deg); }
+  button.twisty:hover:not(:disabled) { background: var(--drop-active); border-color: transparent; color: var(--text); }
+  button.twisty:focus-visible { outline: 2px solid var(--accent); outline-offset: 0; }
+  tr.rep td { font-weight: 600; }
+  tr.dup td { color: var(--muted); }
+  .table-toolbar { display: flex; justify-content: flex-end; gap: 8px; margin-bottom: 8px; }
+  button.small { padding: 3px 12px; font-size: 13px; }
+  @media (max-width: 700px) { td.hdr { --indent: 8px; } }
+
+  /* FASTA export dialog */
+  dialog.modal {
+    width: min(480px, calc(100vw - 32px));
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel);
+    color: var(--text);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, .25);
+  }
+  dialog.modal::backdrop { background: rgba(15, 20, 25, .45); }
+  .modal form { padding: 18px; } /* padding here so a click on the box never counts as a backdrop click */
+  .modal h2 { font-size: 15px; margin: 0 0 6px; font-weight: 600; }
+  .modal p { margin: 0 0 10px; color: var(--muted); }
+  .option { display: flex; gap: 10px; align-items: flex-start; padding: 6px 0; cursor: pointer; }
+  .option input { margin-top: 4px; accent-color: var(--accent); }
+  .option .desc { display: block; color: var(--muted); font-size: 12.5px; }
+  .preview {
+    margin-top: 10px; padding: 8px 10px;
+    border: 1px solid var(--border); border-radius: 5px;
+    background: var(--drop-bg); font-variant-numeric: tabular-nums;
+  }
+  .preview .breakdown { color: var(--muted); font-size: 12.5px; }
+  .modal .actions { justify-content: flex-end; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Sequence Subset Finder</h1>
+  <div class="intro">
+    <p>Groups the sequences of an aligned FASTA file into unique representatives and the shorter sequences they contain.</p>
+    <p>Gaps (<code>-</code>) are removed before comparison. A sequence is a <strong>subset</strong> when its whole ungapped
+      sequence occurs as one contiguous stretch inside a longer sequence; identical ungapped sequences are reported as
+      <strong>duplicates</strong>. Each group's representative is its longest ungapped sequence, and each subset is
+      listed under the shortest longer sequence that contains it. The TXT report lists each record's sequence number,
+      header and classification; the original aligned sequences are available through <strong>Download FASTA</strong>.</p>
+    <p>Everything runs locally in this browser — the file is not uploaded anywhere.</p>
+  </div>
+
+  <section class="panel">
+    <h2>1. Select an aligned FASTA file</h2>
+    <label class="dropzone" id="dropzone">
+      <input type="file" id="fileInput" accept=".fasta,.fas,.fa,.fna,.fst,.aln,.txt,text/plain">
+      <div>Drop a FASTA file here, or <u>click to browse</u></div>
+      <div class="hint">.fasta, .fas, .fa, .txt …</div>
+      <div class="file-name" id="fileName"></div>
+    </label>
+    <div class="actions">
+      <button id="runBtn" disabled>Run analysis</button>
+    </div>
+    <div class="message error hidden" id="errorBox" role="alert"></div>
+  </section>
+
+  <section class="panel hidden" id="resultsPanel">
+    <h2>2. Results</h2>
+    <div class="stats" id="stats"></div>
+    <div class="message warning hidden" id="warningBox"></div>
+    <div class="table-toolbar">
+      <button class="secondary small" id="expandAllBtn">Expand all</button>
+      <button class="secondary small" id="collapseAllBtn">Collapse all</button>
+    </div>
+    <div class="table-wrap">
+      <table class="results">
+        <colgroup><col class="c-num"><col class="c-hdr"><col><col class="c-len"></colgroup>
+        <thead><tr><th>#</th><th>Header</th><th>Status</th><th>Ungapped length</th></tr></thead>
+        <tbody id="resultsBody"></tbody>
+      </table>
+    </div>
+    <div class="footnote"># is the record's position in the input file. Groups are ordered by representative length (longest first).
+      ☗ unique representative · ☖ subset, indented under its immediate parent · = identical duplicate (ignoring gaps).
+      The hierarchy shows sequence containment, not phylogeny.</div>
+    <div class="actions">
+      <button id="downloadBtn">Download report (.txt)</button>
+      <button id="fastaBtn">Download FASTA</button>
+    </div>
+  </section>
+</main>
+
+<dialog class="modal" id="fastaDialog" aria-labelledby="fastaDialogTitle">
+  <form method="dialog" id="fastaForm">
+    <h2 id="fastaDialogTitle">Download FASTA</h2>
+    <p>Exports the original headers and aligned sequences (gaps included) in input file order.
+      With no options selected, every record is exported.</p>
+    <label class="option">
+      <input type="checkbox" id="optRemoveSubsets">
+      <span>Remove subsets
+        <span class="desc">Leaves out every ☖ subset at all nesting levels, together with its identical copies.</span></span>
+    </label>
+    <label class="option">
+      <input type="checkbox" id="optRemoveDuplicates">
+      <span>Remove identical duplicates
+        <span class="desc">Keeps one record per distinct ungapped sequence: the representative, or a subset's first occurrence.</span></span>
+    </label>
+    <div class="preview" id="fastaPreview" aria-live="polite"></div>
+    <div class="actions">
+      <button type="button" class="secondary" id="fastaCancelBtn">Cancel</button>
+      <button type="submit" id="fastaDownloadBtn">Download FASTA</button>
+    </div>
+  </form>
+</dialog>
+
+<script>
+"use strict";
+
+/* ======================================================================
+   FASTA parsing and validation
+   ====================================================================== */
+
+class FastaError extends Error {}
+
+/** Characters allowed in an aligned sequence (after upper-casing). */
+const VALID_SEQUENCE_CHARS = /^[A-Z\-.?*]*$/;
+
+/**
+ * Parse FASTA text into records, in file order.
+ * Multiline sequences are joined, blank lines ignored, sequences upper-cased.
+ * Nothing is dropped: content before the first header, empty headers and
+ * records without sequence data are errors, not silently skipped.
+ * Records with the same header are all kept (they are told apart by position).
+ */
+function parseFasta(text) {
+  const lines = text.replace(/^﻿/, "").split(/\r\n|\r|\n/);
+  const records = [];
+  let current = null;
+
+  lines.forEach((rawLine, i) => {
+    const line = rawLine.trim();
+    if (!line) return;
+
+    if (line.startsWith(">")) {
+      current = { index: records.length + 1, header: line.slice(1).trim(), lineNo: i + 1, chunks: [] };
+      records.push(current);
+    } else {
+      if (!current) {
+        throw new FastaError(
+          `Line ${i + 1}: sequence data appears before the first header line.\n` +
+          `A FASTA file must start with a header line beginning with ">".`
+        );
+      }
+      current.chunks.push(line.replace(/\s+/g, ""));
+    }
+  });
+
+  if (records.length === 0) {
+    throw new FastaError('No FASTA records were found. The file must contain header lines beginning with ">".');
+  }
+
+  return records.map((rec) => {
+    const rawSequence = rec.chunks.join(""); // original characters, used for FASTA export
+    const sequence = rawSequence.toUpperCase();
+    const where = `Record ${rec.index} (line ${rec.lineNo})`;
+
+    if (!rec.header) {
+      throw new FastaError(`${where} has an empty header. Every record needs an identifier after ">".`);
+    }
+    if (!sequence) {
+      throw new FastaError(`${where}, "${rec.header}", has no sequence data.`);
+    }
+    if (!VALID_SEQUENCE_CHARS.test(sequence)) {
+      const pos = sequence.search(/[^A-Z\-.?*]/);
+      throw new FastaError(
+        `${where}, "${rec.header}", contains an unexpected character ` +
+        `"${sequence[pos]}" at alignment column ${pos + 1}.\n` +
+        `Sequences may contain letters (nucleotide/IUPAC codes), "-" for gaps, and "?", ".", "*".`
+      );
+    }
+    return { index: rec.index, header: rec.header, sequence, rawSequence };
+  });
+}
+
+/** Check that every record has the same alignment length. Returns that length. */
+function validateAlignment(records) {
+  const expected = records[0].sequence.length;
+  const mismatched = records.filter((r) => r.sequence.length !== expected);
+
+  if (mismatched.length > 0) {
+    const shown = mismatched.slice(0, 10)
+      .map((r) => `  • Record ${r.index}, "${r.header}": ${r.sequence.length} columns`)
+      .join("\n");
+    const more = mismatched.length > 10 ? `\n  … and ${mismatched.length - 10} more` : "";
+    throw new FastaError(
+      `The sequences are not all the same length, so this does not look like an aligned FASTA file.\n` +
+      `Record 1, "${records[0].header}", has ${expected} columns, but:\n${shown}${more}\n` +
+      `Align the sequences first (e.g. with MAFFT, MUSCLE or Clustal) and try again.`
+    );
+  }
+  return expected;
+}
+
+/** Collect non-fatal observations worth showing to the user. */
+function collectWarnings(records) {
+  const warnings = [];
+
+  const byHeader = new Map();
+  for (const r of records) {
+    if (!byHeader.has(r.header)) byHeader.set(r.header, []);
+    byHeader.get(r.header).push(r.index);
+  }
+  for (const [header, indices] of byHeader) {
+    if (indices.length > 1) {
+      warnings.push(`Header "${header}" occurs ${indices.length} times (records ${indices.join(", ")}). All are kept.`);
+    }
+  }
+
+  for (const r of records) {
+    if (ungap(r.sequence).length === 0) {
+      warnings.push(`Record ${r.index}, "${r.header}", contains only gaps.`);
+    }
+  }
+  return warnings;
+}
+
+/* ======================================================================
+   Grouping (mirrors group_sequence_subsets in sequence_subsets.py)
+   ====================================================================== */
+
+function ungap(sequence) {
+  return sequence.replace(/-/g, "");
+}
+
+function compareStrings(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/** Longest first, then header, then original file position. */
+function compareEntries(a, b) {
+  return (b.ungapped.length - a.ungapped.length)
+    || compareStrings(a.header, b.header)
+    || (a.index - b.index);
+}
+
+/**
+ * Group records by contiguous substring containment of their ungapped sequences.
+ *
+ * Returns groups in creation order (longest representative first). Each group:
+ *   { number, representative, members }   (members sorted like the reference, rep first)
+ * Each entry gets:
+ *   role: "representative" | "duplicate" | "subset"
+ *   group: the group object it belongs to
+ *   duplicateOf: for duplicates, the record it repeats — the representative for
+ *                copies of the representative, otherwise the first occurrence
+ *                (in file order) of that shorter sequence
+ *   alsoContainedIn: other representatives that also contain it (non-representatives only)
+ *   identicalTo: other members of the same group with the same ungapped sequence
+ *
+ * Group membership and representative choice are decided entirely by the loop
+ * below; the role refinement afterwards only relabels members.
+ */
+function groupSequenceSubsets(records) {
+  const entries = records.map((r) => ({ ...r, ungapped: ungap(r.sequence) }));
+  const order = entries.slice().sort(compareEntries);
+  const groups = [];
+
+  for (const entry of order) {
+    const containing = groups.filter((g) => {
+      const repSeq = g.representative.ungapped;
+      // An all-gap (empty) sequence only groups with other empty sequences,
+      // exactly as in the Python implementation.
+      return entry.ungapped ? repSeq.includes(entry.ungapped) : repSeq === "";
+    });
+
+    if (containing.length === 0) {
+      const group = { number: groups.length + 1, representative: entry, members: [entry] };
+      groups.push(group);
+      Object.assign(entry, { role: "representative", group, alsoContainedIn: [] });
+    } else {
+      const group = containing[0]; // first match, as in the reference implementation
+      group.members.push(entry);
+      Object.assign(entry, {
+        group,
+        alsoContainedIn: containing.slice(1).map((g) => g.representative),
+      });
+    }
+  }
+
+  for (const group of groups) {
+    group.members.sort(compareEntries);
+    for (const m of group.members) {
+      m.identicalTo = group.members.filter((o) => o !== m && o.ungapped === m.ungapped);
+    }
+    assignNonRepresentativeRoles(group);
+    buildContainmentHierarchy(group);
+  }
+
+  return { entries, groups };
+}
+
+/**
+ * Label every non-representative member of a group:
+ *   - same ungapped sequence as the representative -> duplicate of the representative
+ *   - first occurrence (file order) of a shorter sequence -> subset
+ *   - later copies of that shorter sequence -> duplicate of its first occurrence
+ */
+function assignNonRepresentativeRoles(group) {
+  const rep = group.representative;
+  const firstOccurrence = new Map(); // ungapped sequence -> earliest record in file order
+
+  for (const m of group.members) {
+    if (m === rep || m.ungapped === rep.ungapped) continue;
+    const first = firstOccurrence.get(m.ungapped);
+    if (!first || m.index < first.index) firstOccurrence.set(m.ungapped, m);
+  }
+
+  for (const m of group.members) {
+    if (m === rep) continue;
+    if (m.ungapped === rep.ungapped) {
+      Object.assign(m, { role: "duplicate", duplicateOf: rep });
+    } else {
+      const first = firstOccurrence.get(m.ungapped);
+      Object.assign(m, first === m ? { role: "subset" } : { role: "duplicate", duplicateOf: first });
+    }
+  }
+}
+
+/* ======================================================================
+   Containment hierarchy within a group (display layer only)
+
+   Runs after grouping and never changes group membership, representatives
+   or roles. Each distinct ungapped sequence in a group is one node, whose
+   record is the representative (root) or the subset's first occurrence.
+   A node's parent is the SHORTEST strictly longer node in the same group that
+   contains it as a contiguous substring; ties are broken by header, then file
+   position (compareEntries), and the other equally short containers are kept
+   as alternativeParents. Parents are always strictly longer, so the result is
+   a tree (no cycles). This describes exact sequence containment only — it is
+   not a phylogeny.
+   ====================================================================== */
+
+/**
+ * Sets on the group:
+ *   root:    the representative's node
+ *   ordered: every member exactly once, in display order, as { entry, depth }
+ * Sets on every member:
+ *   node:   the node it belongs to  (node.record is the canonical record)
+ *   depth:  0 for the representative; children/duplicates are one level deeper
+ * Sets on subsets (role "subset"):
+ *   parent:             the immediate parent's canonical record
+ *   alternativeParents: other equally short containing records
+ */
+function buildContainmentHierarchy(group) {
+  const nodeOf = new Map(); // ungapped sequence -> node
+  const nodes = [];
+  for (const m of group.members) {
+    if (m.role === "duplicate") continue;
+    const node = { record: m, ungapped: m.ungapped, parentNode: null, alternatives: [], duplicates: [], children: [] };
+    nodeOf.set(m.ungapped, node);
+    nodes.push(node);
+  }
+  for (const m of group.members) {
+    m.node = nodeOf.get(m.ungapped);
+    if (m.role === "duplicate") m.node.duplicates.push(m);
+  }
+  for (const node of nodes) node.duplicates.sort((a, b) => a.index - b.index);
+
+  // Longest first, ties by header then file position (same rule as grouping).
+  nodes.sort((a, b) => compareEntries(a.record, b.record));
+  const root = nodeOf.get(group.representative.ungapped);
+
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    if (node === root) continue;
+    // Walk towards longer nodes; stop after the first length that has a container.
+    const containers = [];
+    let foundLength = -1;
+    for (let j = i - 1; j >= 0; j--) {
+      const candidate = nodes[j];
+      const len = candidate.ungapped.length;
+      if (len === node.ungapped.length) continue;          // same length: identical or unrelated
+      if (foundLength !== -1 && len !== foundLength) break; // past the shortest container length
+      if (candidate.ungapped.includes(node.ungapped)) {
+        containers.push(candidate);
+        foundLength = len;
+      }
+    }
+    if (containers.length === 0) {
+      // Cannot happen: every member is contained in its group's representative.
+      throw new Error(`Internal error: no containing sequence found for record ${node.record.index}.`);
+    }
+    containers.sort((a, b) => compareEntries(a.record, b.record));
+    node.parentNode = containers[0];
+    node.alternatives = containers.slice(1);
+    node.parentNode.children.push(node);
+  }
+
+  group.root = root;
+  group.ordered = [];
+  const visit = (node, depth) => {
+    node.depth = depth;
+    node.record.depth = depth;
+    if (node.parentNode) {
+      node.record.parent = node.parentNode.record;
+      node.record.alternativeParents = node.alternatives.map((n) => n.record);
+    }
+    group.ordered.push({ entry: node.record, depth });
+    for (const d of node.duplicates) {
+      d.depth = depth + 1;
+      group.ordered.push({ entry: d, depth: depth + 1 });
+    }
+    node.children.sort((a, b) => compareEntries(a.record, b.record));
+    for (const child of node.children) visit(child, depth + 1);
+  };
+  visit(root, 0);
+}
+
+/* ======================================================================
+   Labels and report
+   ====================================================================== */
+
+const SYMBOLS = { representative: "☗", subset: "☖", duplicate: "=" };
+
+/** Status text without the symbol. Subsets refer to their immediate parent. */
+function statusText(entry) {
+  if (entry.role === "representative") return "UNIQUE / REPRESENTATIVE";
+  if (entry.role === "duplicate") return `IDENTICAL DUPLICATE OF SEQUENCE ${entry.duplicateOf.index}`;
+  return `SUBSET OF SEQUENCE ${entry.parent.index}`;
+}
+
+function statusLabel(entry) {
+  return `${SYMBOLS[entry.role]} ${statusText(entry)}`;
+}
+
+function summarise(analysis) {
+  const count = (role) => analysis.entries.filter((e) => e.role === role).length;
+  return {
+    total: analysis.entries.length,
+    groups: analysis.groups.length,
+    duplicates: count("duplicate"),
+    subsets: count("subset"),
+  };
+}
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+const seqList = (entries) => entries.map((e) => `Sequence ${e.index}`).join(", ");
+
+const REPORT_INDENT = 4; // spaces per hierarchy level
+const REPORT_GROUP_SEPARATOR = "-".repeat(68);
+
+/** Split a string into fixed-width chunks (characters unchanged). */
+function chunk(text, width) {
+  const parts = [];
+  for (let i = 0; i < text.length; i += width) parts.push(text.slice(i, i + width));
+  return parts.length ? parts : [""];
+}
+
+function buildReport(analysis, meta) {
+  const s = summarise(analysis);
+  const out = [];
+
+  out.push("Sequence Subset Analysis", "========================");
+  out.push(`Input file: ${meta.fileName}`);
+  out.push(`Generated: ${meta.generated}`);
+  out.push(`Alignment length: ${meta.alignmentLength} columns`, "");
+  out.push(`Total sequences: ${s.total}`);
+  out.push(`Unique representatives: ${s.groups}`);
+  out.push(`Identical duplicates: ${s.duplicates}`);
+  out.push(`Subset sequences: ${s.subsets}`, "");
+  out.push(
+    "Method",
+    "- Gaps (-) are removed; sequences are compared by exact, contiguous substring",
+    "  containment of their ungapped sequences.",
+    "- Groups: sorted longest first (ties: header, then file position), each sequence",
+    "  joins the first group whose representative contains it, else starts a new",
+    "  group. The representative is the group's longest ungapped sequence.",
+    "- Hierarchy: each distinct subset sits under its immediate parent, the shortest",
+    "  longer sequence in the group that contains it (ties: header, then file",
+    "  position; the others are noted as alternative parents). This shows sequence",
+    "  containment only, NOT phylogeny.",
+    "- Duplicates: records with the same ungapped sequence (gaps may differ) are one",
+    "  sequence; the copies are listed under its canonical record (the representative,",
+    "  or a subset's first occurrence) in file order.",
+    "",
+    "Line format: <symbol> #<sequence no.>  <status>  <ungapped length> nt  <FASTA header>",
+    `  ${SYMBOLS.representative} unique representative   ${SYMBOLS.subset} distinct subset   ${SYMBOLS.duplicate} identical duplicate`,
+    "  #N = position in the input file. Indentation = level in the hierarchy.",
+    "  [alt. parents: ...] = other equally short containing sequences.",
+    "  [also in reps: ...] = representatives of other groups that also contain it.",
+    "Nucleotide sequences are not included; use Download FASTA for those.",
+    ""
+  );
+
+  if (meta.warnings.length) {
+    out.push("Notes");
+    meta.warnings.forEach((w) => out.push(`- ${w}`));
+    out.push("");
+  }
+
+  analysis.groups.forEach((g, i) => {
+    // Dashed separator between consecutive groups; the previous group already ended with a blank line.
+    if (i > 0) out.push(REPORT_GROUP_SEPARATOR, "");
+    out.push(`GROUP ${g.number} — ${plural(g.members.length, "sequence")} — representative #${g.representative.index}`);
+    for (const { entry, depth } of g.ordered) {
+      out.push(" ".repeat(depth * REPORT_INDENT) + reportLine(entry));
+    }
+    out.push("");
+  });
+
+  return out.join("\r\n");
+}
+
+/** One report line per record: symbol, number, status (with parent), length, header, annotations. */
+function reportLine(e) {
+  const status =
+    e.role === "representative" ? "UNIQUE / REPRESENTATIVE"
+    : e.role === "duplicate" ? `IDENTICAL DUPLICATE OF #${e.duplicateOf.index}`
+    : `SUBSET OF #${e.parent.index}`;
+  const nums = (list) => list.map((x) => `#${x.index}`).join(", ");
+  let line = `${SYMBOLS[e.role]} #${e.index}  ${status}  ${e.ungapped.length} nt  ${e.header}`;
+  if (e.alternativeParents && e.alternativeParents.length) line += `  [alt. parents: ${nums(e.alternativeParents)}]`;
+  if (e.alsoContainedIn.length) line += `  [also in reps: ${nums(e.alsoContainedIn)}]`;
+  return line;
+}
+
+/* ======================================================================
+   FASTA export
+   ====================================================================== */
+
+const FASTA_LINE_WIDTH = 80;
+
+/**
+ * Records to export, in original file order.
+ *   removeSubsets:    drop every subset node (all levels) and its duplicates
+ *   removeDuplicates: keep one record per distinct ungapped sequence
+ * Representatives are always kept.
+ */
+function selectExportRecords(analysis, { removeSubsets = false, removeDuplicates = false } = {}) {
+  return analysis.entries.filter((e) => {
+    if (e.role === "representative") return true;
+    const underRepresentative = e.node === e.group.root;
+    if (removeSubsets && !underRepresentative) return false; // subset node or a copy of one
+    if (removeDuplicates && e.role === "duplicate") return false;
+    return true;
+  });
+}
+
+/** Standard FASTA: original header and original aligned characters, wrapped. */
+function buildFasta(entries) {
+  const out = [];
+  for (const e of entries) {
+    out.push(`>${e.header}`);
+    out.push(...chunk(e.rawSequence, FASTA_LINE_WIDTH));
+  }
+  return out.join("\n") + "\n";
+}
+
+/** Full pipeline on raw FASTA text. Throws FastaError on invalid input. */
+function analyseFasta(text, fileName) {
+  const records = parseFasta(text);
+  const alignmentLength = validateAlignment(records);
+  const warnings = collectWarnings(records);
+  const analysis = groupSequenceSubsets(records);
+  const report = buildReport(analysis, {
+    fileName,
+    alignmentLength,
+    warnings,
+    generated: new Date().toLocaleString(),
+  });
+  return { analysis, summary: summarise(analysis), warnings, report };
+}
+
+/* ======================================================================
+   User interface
+   ====================================================================== */
+
+const ui = {
+  dropzone: document.getElementById("dropzone"),
+  fileInput: document.getElementById("fileInput"),
+  fileName: document.getElementById("fileName"),
+  runBtn: document.getElementById("runBtn"),
+  errorBox: document.getElementById("errorBox"),
+  resultsPanel: document.getElementById("resultsPanel"),
+  stats: document.getElementById("stats"),
+  warningBox: document.getElementById("warningBox"),
+  resultsBody: document.getElementById("resultsBody"),
+  downloadBtn: document.getElementById("downloadBtn"),
+  expandAllBtn: document.getElementById("expandAllBtn"),
+  collapseAllBtn: document.getElementById("collapseAllBtn"),
+  fastaBtn: document.getElementById("fastaBtn"),
+  fastaDialog: document.getElementById("fastaDialog"),
+  fastaForm: document.getElementById("fastaForm"),
+  optRemoveSubsets: document.getElementById("optRemoveSubsets"),
+  optRemoveDuplicates: document.getElementById("optRemoveDuplicates"),
+  fastaPreview: document.getElementById("fastaPreview"),
+  fastaCancelBtn: document.getElementById("fastaCancelBtn"),
+};
+
+// rows: table rows in display order, used for collapsing (see applyCollapse)
+const state = { file: null, result: null, rows: [] };
+
+function showError(message) {
+  ui.errorBox.textContent = message;
+  ui.errorBox.classList.toggle("hidden", !message);
+}
+
+function selectFile(file) {
+  state.file = file || null;
+  state.result = null;
+  ui.fileName.textContent = file ? `${file.name} (${(file.size / 1024).toFixed(1)} KB)` : "";
+  ui.runBtn.disabled = !file;
+  ui.resultsPanel.classList.add("hidden");
+  showError("");
+}
+
+function cell(text, className) {
+  const td = document.createElement("td");
+  td.textContent = text;
+  if (className) td.className = className;
+  return td;
+}
+
+function renderResults(result) {
+  const s = result.summary;
+  ui.stats.innerHTML = "";
+  [
+    [s.total, "Total sequences"],
+    [s.groups, "Unique representatives"],
+    [s.duplicates, "Identical duplicates"],
+    [s.subsets, "Subset sequences"],
+  ].forEach(([value, label]) => {
+    const div = document.createElement("div");
+    div.className = "stat";
+    div.innerHTML = `<div class="value"></div><div class="label"></div>`;
+    div.children[0].textContent = value;
+    div.children[1].textContent = label;
+    ui.stats.appendChild(div);
+  });
+
+  ui.warningBox.textContent = result.warnings.length ? result.warnings.join("\n") : "";
+  ui.warningBox.classList.toggle("hidden", result.warnings.length === 0);
+
+  renderTable(result.analysis);
+  ui.resultsPanel.classList.remove("hidden");
+}
+
+/** Header cell = tree cell: indentation by depth, disclosure arrow (nodes with descendants), header text. */
+function headerCell(entry, depth, rowIndex, collapsible) {
+  const td = document.createElement("td");
+  td.className = "hdr";
+  const tree = document.createElement("div");
+  tree.className = "tree";
+  tree.style.setProperty("--depth", depth);
+
+  if (collapsible) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "twisty";
+    btn.dataset.row = rowIndex;
+    btn.setAttribute("aria-label", `Show or hide sequences under sequence ${entry.index}`);
+    tree.appendChild(btn);
+  } else {
+    const spacer = document.createElement("span");
+    spacer.className = "twisty-spacer";
+    tree.appendChild(spacer);
+  }
+
+  const text = document.createElement("span");
+  text.className = "text";
+  text.textContent = entry.header;
+  tree.appendChild(text);
+  td.appendChild(tree);
+  return td;
+}
+
+/** Status cell (not indented): symbol and label; alternative parents etc. as a tooltip. */
+function statusCell(entry) {
+  const td = document.createElement("td");
+  td.className = "status";
+  const wrap = document.createElement("div");
+  wrap.className = "status-cell";
+  const sym = document.createElement("span");
+  sym.className = "sym";
+  sym.textContent = SYMBOLS[entry.role];
+  const label = document.createElement("span");
+  label.textContent = statusText(entry);
+  wrap.append(sym, label);
+
+  const notes = [];
+  if (entry.alternativeParents && entry.alternativeParents.length) {
+    notes.push(`Alternative parent(s) of equal length: ${seqList(entry.alternativeParents)}`);
+  }
+  if (entry.alsoContainedIn.length) {
+    notes.push(`Also contained in representative(s): ${seqList(entry.alsoContainedIn)}`);
+  }
+  if (notes.length) td.title = notes.join("\n");
+
+  td.appendChild(wrap);
+  return td;
+}
+
+function renderTable(analysis) {
+  const rows = [];
+  const frag = document.createDocumentFragment();
+
+  for (const g of analysis.groups) {
+    const groupRow = document.createElement("tr");
+    groupRow.className = "group-row";
+    const td = cell(`Group ${g.number} — ${plural(g.members.length, "sequence")}`);
+    td.colSpan = 4;
+    groupRow.appendChild(td);
+    frag.appendChild(groupRow);
+    rows.push({ tr: groupRow, depth: -1, collapsible: false, collapsed: false });
+
+    for (const { entry, depth } of g.ordered) {
+      const isNode = entry.role !== "duplicate";
+      const collapsible = isNode && (entry.node.children.length > 0 || entry.node.duplicates.length > 0);
+      const tr = document.createElement("tr");
+      tr.className = entry.role === "representative" ? "rep" : entry.role === "duplicate" ? "dup" : "sub";
+      tr.append(
+        cell(String(entry.index), "num"),
+        headerCell(entry, depth, rows.length, collapsible),
+        statusCell(entry),
+        cell(String(entry.ungapped.length), "num")
+      );
+      frag.appendChild(tr);
+      rows.push({ tr, depth, collapsible, collapsed: false, twisty: tr.querySelector(".twisty") });
+    }
+  }
+
+  // end = index just past each row's subtree (first later row at the same or a shallower depth).
+  const open = [];
+  rows.forEach((row, i) => {
+    while (open.length && open[open.length - 1].depth >= row.depth) open.pop().end = i;
+    open.push(row);
+  });
+  while (open.length) open.pop().end = rows.length;
+
+  state.rows = rows;
+  ui.resultsBody.innerHTML = "";
+  ui.resultsBody.appendChild(frag);
+  collapseToRepresentatives();
+}
+
+/**
+ * Show/hide rows in [from, to) from the collapsed flags. Rows are in depth-first
+ * order, so everything below a visible collapsed row (deeper than it) is hidden
+ * until the next row at the same or a shallower level. `from` must be a visible
+ * row (or 0); toggling a node passes just that node's own subtree.
+ */
+function applyCollapse(from = 0, to = state.rows.length) {
+  let hideBelow = Infinity;
+  for (let i = from; i < to; i++) {
+    const row = state.rows[i];
+    if (row.twisty) row.twisty.setAttribute("aria-expanded", String(!row.collapsed));
+    if (row.depth > hideBelow) {
+      row.tr.classList.add("hidden");
+      continue;
+    }
+    row.tr.classList.remove("hidden");
+    hideBelow = row.collapsible && row.collapsed ? row.depth : Infinity;
+  }
+}
+
+/**
+ * Initial display: fold every group to its representative, with the subsets
+ * inside expanded, so opening a representative shows its whole hierarchy.
+ */
+function collapseToRepresentatives() {
+  for (const row of state.rows) row.collapsed = row.collapsible && row.depth === 0;
+  applyCollapse();
+}
+
+/** Collapse every expandable node at every level (toolbar "Collapse all"). */
+function collapseAll() {
+  for (const row of state.rows) row.collapsed = row.collapsible;
+  applyCollapse();
+}
+
+function expandAll() {
+  for (const row of state.rows) row.collapsed = false;
+  applyCollapse();
+}
+
+function toggleRow(rowIndex) {
+  const row = state.rows[rowIndex];
+  if (!row || !row.collapsible) return;
+  row.collapsed = !row.collapsed;
+  applyCollapse(rowIndex, row.end); // only this node's own subtree
+}
+
+async function runAnalysis() {
+  if (!state.file) return;
+  showError("");
+  ui.resultsPanel.classList.add("hidden");
+  try {
+    const text = await state.file.text();
+    state.result = analyseFasta(text, state.file.name);
+    renderResults(state.result);
+  } catch (err) {
+    state.result = null;
+    showError(err instanceof FastaError ? err.message : `Could not analyse the file: ${err.message}`);
+  }
+}
+
+function inputBaseName() {
+  return state.file.name.replace(/\.[^.]+$/, "") || "sequences";
+}
+
+function saveFile(content, fileName, type) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadReport() {
+  if (!state.result) return;
+  // The BOM helps older Windows editors display the ☗/☖ symbols correctly.
+  saveFile("﻿" + state.result.report, `${inputBaseName()}_subset_report.txt`, "text/plain;charset=utf-8");
+}
+
+/* ---------- FASTA export dialog ---------- */
+
+function exportOptions() {
+  return {
+    removeSubsets: ui.optRemoveSubsets.checked,
+    removeDuplicates: ui.optRemoveDuplicates.checked,
+  };
+}
+
+function updateFastaPreview() {
+  const analysis = state.result.analysis;
+  const selected = selectExportRecords(analysis, exportOptions());
+  const count = (role) => selected.filter((e) => e.role === role).length;
+  const fmt = (n) => n.toLocaleString();
+
+  ui.fastaPreview.innerHTML = `<div><strong></strong> of <span></span> records will be exported</div><div class="breakdown"></div>`;
+  ui.fastaPreview.querySelector("strong").textContent = fmt(selected.length);
+  ui.fastaPreview.querySelector("span").textContent = fmt(analysis.entries.length);
+  ui.fastaPreview.querySelector(".breakdown").textContent =
+    `${fmt(count("representative"))} representatives · ${fmt(count("subset"))} subsets · ` +
+    `${fmt(count("duplicate"))} identical duplicates`;
+  ui.fastaForm.querySelector("#fastaDownloadBtn").disabled = selected.length === 0;
+}
+
+function openFastaDialog() {
+  if (!state.result) return;
+  ui.optRemoveSubsets.checked = false;
+  ui.optRemoveDuplicates.checked = false;
+  updateFastaPreview();
+  ui.fastaDialog.showModal();
+}
+
+function downloadFasta() {
+  const selected = selectExportRecords(state.result.analysis, exportOptions());
+  saveFile(buildFasta(selected), `${inputBaseName()}_subset_filtered.fasta`, "text/plain;charset=utf-8");
+}
+
+ui.fileInput.addEventListener("change", () => selectFile(ui.fileInput.files[0]));
+ui.runBtn.addEventListener("click", runAnalysis);
+ui.downloadBtn.addEventListener("click", downloadReport);
+ui.expandAllBtn.addEventListener("click", expandAll);
+ui.collapseAllBtn.addEventListener("click", collapseAll);
+ui.resultsBody.addEventListener("click", (e) => {
+  const btn = e.target.closest("button.twisty");
+  if (btn) toggleRow(Number(btn.dataset.row));
+});
+
+ui.fastaBtn.addEventListener("click", openFastaDialog);
+ui.optRemoveSubsets.addEventListener("change", updateFastaPreview);
+ui.optRemoveDuplicates.addEventListener("change", updateFastaPreview);
+ui.fastaCancelBtn.addEventListener("click", () => ui.fastaDialog.close());
+ui.fastaForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  downloadFasta();
+  ui.fastaDialog.close();
+});
+// Clicking the dimmed backdrop (outside the dialog box) closes it, like Cancel.
+ui.fastaDialog.addEventListener("click", (e) => {
+  if (e.target === ui.fastaDialog) ui.fastaDialog.close();
+});
+
+["dragenter", "dragover"].forEach((type) =>
+  ui.dropzone.addEventListener(type, (e) => { e.preventDefault(); ui.dropzone.classList.add("active"); })
+);
+["dragleave", "drop"].forEach((type) =>
+  ui.dropzone.addEventListener(type, (e) => { e.preventDefault(); ui.dropzone.classList.remove("active"); })
+);
+ui.dropzone.addEventListener("drop", (e) => {
+  const files = e.dataTransfer.files;
+  if (files.length > 1) {
+    selectFile(null);
+    showError("Please drop a single FASTA file.");
+    return;
+  }
+  if (files.length === 1) selectFile(files[0]);
+});
+// Stop a file dropped outside the drop zone from replacing the page.
+window.addEventListener("dragover", (e) => e.preventDefault());
+window.addEventListener("drop", (e) => e.preventDefault());
+</script>
+</body>
+</html>

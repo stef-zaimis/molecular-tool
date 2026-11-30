@@ -268,6 +268,10 @@ function registerIpc(): void {
   ipcMain.handle('project:remove-focal-entries', forward('project.removeFocalEntries'));
   ipcMain.handle('project:focal-presence', forward('project.focalPresence'));
   ipcMain.handle('project:run-molecular-diagnosis', forward('project.runMolecularDiagnosis'));
+  ipcMain.handle(
+    'project:refine-molecular-diagnosis',
+    forward('project.refineMolecularDiagnosis'),
+  );
   /*
    * Stop. Written straight to the running child, whose stdin reader answers it
    * out of band while the run is still busy. Never STARTS a backend: with no

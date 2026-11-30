@@ -164,9 +164,18 @@ def run_pipeline_on_sequences(
     observer: RunObserver = NULL_OBSERVER,
     comparison_summary: str | None = None,
     sequences_read: int | None = None,
+    optimise_five_sites: bool = True,
 ) -> PipelineResult:
     """
     The pipeline body, over sequences that are ALREADY parsed and verified.
+
+    `optimise_five_sites` (default True, the legacy combined behaviour) runs
+    the Gap5/Avg5 search before the outputs are written, exactly as before.
+    False makes this the PRIMARY stage of the two-stage workflow: the search is
+    skipped entirely, the report says it was not computed, and the workbook
+    holds only the `Full` sheet. The refinement is then a separate, explicit
+    step (`core.find_best_site_subsets`, `refinement.py`). Every scientific
+    result of the primary stage is identical either way.
 
     Extracted from `run_pipeline_core` so a multi-file run can combine several
     verified alignments in memory instead of writing and re-parsing a temporary
@@ -237,16 +246,18 @@ def run_pipeline_on_sequences(
         stopped_at_length=dmc.stopped_at_length,
     )
 
-    with observer.stage(STAGE_FIVE_SITE, sites=len(dmc.unique)):
-        observer.progress(STAGE_FIVE_SITE, current=0, total=None)
-        five_site_result = find_best_five_site_sets(
-            sequences=sequences,
-            ref_id=ref_id,
-            sites=dmc.unique,
-            focal_strings=selectors,
-            diagnostic_states=dmc.states,
-            observer=observer,
-        )
+    five_site_result = None
+    if optimise_five_sites:
+        with observer.stage(STAGE_FIVE_SITE, sites=len(dmc.unique)):
+            observer.progress(STAGE_FIVE_SITE, current=0, total=None)
+            five_site_result = find_best_five_site_sets(
+                sequences=sequences,
+                ref_id=ref_id,
+                sites=dmc.unique,
+                focal_strings=selectors,
+                diagnostic_states=dmc.states,
+                observer=observer,
+            )
 
     with observer.stage(STAGE_FINISHING, output_dir=str(output_dir)):
         observer.progress(STAGE_FINISHING)
@@ -303,8 +314,8 @@ def run_pipeline_on_sequences(
             ref_id=ref_id,
             full_sites=dmc.unique,
             focal_strings=selectors,
-            best_gap_sites=five_site_result.best_gap_sites,
-            best_avg_sites=five_site_result.best_avg_sites,
+            best_gap_sites=five_site_result.best_gap_sites if five_site_result else None,
+            best_avg_sites=five_site_result.best_avg_sites if five_site_result else None,
             diagnostic_states=dmc.states,
         )
 
@@ -313,6 +324,7 @@ def run_pipeline_on_sequences(
         xlsx_output_path=xlsx_output_path,
         dmc=dmc,
         consensus_txt_output_path=consensus_txt_output_path,
+        ref_id=ref_id,
     )
 
 

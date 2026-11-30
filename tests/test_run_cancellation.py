@@ -26,7 +26,6 @@ import pytest
 
 from molecular_diagnosis.progress import (
     STAGE_DMC_SEARCH,
-    STAGE_FIVE_SITE,
     STAGE_WRITING_REPORT,
     STAGE_WRITING_WORKBOOK,
     ProgressTicker,
@@ -182,7 +181,10 @@ def test_the_registry_is_bounded_and_discardable():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("stage", [STAGE_DMC_SEARCH, STAGE_FIVE_SITE, "validating_focal"])
+# The project run is now the PRIMARY stage and never enters `five_site`; the
+# site-subset search is a separate refinement, whose stops are covered in
+# tests/test_refinement.py. `consensus` takes its place as a pre-output stage.
+@pytest.mark.parametrize("stage", [STAGE_DMC_SEARCH, "consensus", "validating_focal"])
 def test_a_stop_before_outputs_leaves_no_files(project, tmp_path, stage):
     file_id = link(project, tmp_path, "a.fasta", SEVEN_SITES)
     set_id = project.save_focal_set(focal_set_id=None, title="t", headers=FOCAL)["id"]

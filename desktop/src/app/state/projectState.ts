@@ -9,8 +9,13 @@ import type {
   OpenProjectResult,
   ProjectCapabilities,
   ProjectDiagnosisResult,
+  ProjectRefinementResult,
+  RefinementObjectiveName,
+  RefinementObjectiveSetting,
+  RefinementSettings,
   SourceStatusPayload,
 } from '../../backendContract';
+import { DEFAULT_REFINEMENT_SETTINGS } from './refinement';
 import type { FocalDraft, HeaderListKind } from './focalDrafts';
 import {
   blankDraft,
@@ -156,6 +161,8 @@ export type DiagnosisRunState =
       readonly stopping: boolean;
       /** The analysis inputs this run was started with (see `runInputKey`). */
       readonly inputKey: string;
+      /** The inputs its RESULT depends on (see `refinementInputKey`). */
+      readonly refinementKey: string;
     }
   | {
       readonly status: 'succeeded';
@@ -167,10 +174,80 @@ export type DiagnosisRunState =
        * offered while the current inputs still match.
        */
       readonly inputKey: string;
+      /**
+       * The inputs this primary RESULT depends on, maximum size included.
+       * Refinement is only offered while the current inputs still match.
+       */
+      readonly refinementKey: string;
     }
   | { readonly status: 'failed'; readonly error: BackendError }
   /** The user stopped the run. Not a failure, and nothing from it is a result. */
   | { readonly status: 'cancelled' };
+
+/**
+ * Stage 2: a Gap / Average similarity refinement of the primary result.
+ *
+ * Its own slice, never folded into `diagnosisRun`: a refinement that fails or
+ * is stopped must leave the primary result exactly as it was, and the primary
+ * result must stay visible while a refinement runs. Every non-idle state names
+ * the primary result it belongs to.
+ */
+export type RefinementRunState =
+  | { readonly status: 'idle' }
+  | {
+      readonly status: 'running';
+      readonly runToken: string;
+      readonly startedAt: number;
+      readonly progress: DiagnosisProgress | null;
+      readonly stopping: boolean;
+      readonly primaryResultId: string;
+      readonly settings: RefinementSettings;
+      readonly previous: RefinementOutcome | null;
+    }
+  | {
+      readonly status: 'succeeded';
+      readonly primaryResultId: string;
+      readonly settings: RefinementSettings;
+      readonly result: ProjectRefinementResult;
+    }
+  | {
+      readonly status: 'failed';
+      readonly primaryResultId: string;
+      readonly error: BackendError;
+      readonly previous: RefinementOutcome | null;
+    }
+  | {
+      readonly status: 'cancelled';
+      readonly primaryResultId: string;
+      readonly previous: RefinementOutcome | null;
+    };
+
+/**
+ * A successful refinement of the CURRENT primary result.
+ *
+ * Kept as `previous` while a later refinement of the same primary result runs,
+ * fails or is stopped: that refinement never touches the earlier one's files,
+ * so the panel keeps listing them instead of hiding a result that still exists.
+ * A new primary diagnosis drops it with everything else.
+ */
+export interface RefinementOutcome {
+  readonly settings: RefinementSettings;
+  readonly result: ProjectRefinementResult;
+}
+
+/** The latest successful refinement this state still knows about, or null. */
+export function previousRefinement(refinement: RefinementRunState): RefinementOutcome | null {
+  switch (refinement.status) {
+    case 'succeeded':
+      return { settings: refinement.settings, result: refinement.result };
+    case 'running':
+    case 'failed':
+    case 'cancelled':
+      return refinement.previous;
+    default:
+      return null;
+  }
+}
 
 /**
  * The persistent project this session has open.
@@ -263,8 +340,15 @@ export interface AppState {
    * edit, committed by Save like any other.
    */
   readonly titleEditingKey: string | null;
-  /** The most recent Molecular Diagnosis run. */
+  /** The most recent Molecular Diagnosis run (Stage 1, the primary diagnosis). */
   readonly diagnosisRun: DiagnosisRunState;
+  /**
+   * Stage 2 settings. Changing them never reruns, or invalidates, Stage 1.
+   * Defaults reproduce the old combined behaviour: Gap 5 and Average 5.
+   */
+  readonly refinementSettings: RefinementSettings;
+  /** The most recent refinement of the current primary result. */
+  readonly diagnosisRefinement: RefinementRunState;
   /** Transient banner text. */
   readonly notice: string | null;
   readonly project: ProjectOpenState;
@@ -358,6 +442,8 @@ export function createInitialState(): AppState {
     viewerSnap: DEFAULT_VIEWER_SNAP,
     titleEditingKey: null,
     diagnosisRun: { status: 'idle' },
+    refinementSettings: DEFAULT_REFINEMENT_SETTINGS,
+    diagnosisRefinement: { status: 'idle' },
     notice: null,
     project: { status: 'closed' },
     sources: EMPTY_SOURCES,
@@ -423,6 +509,7 @@ export type AppAction =
       runToken: string;
       startedAt: number;
       inputKey: string;
+      refinementKey: string;
     }
   | { type: 'diagnosisProgress'; progress: DiagnosisProgress }
   | { type: 'diagnosisStopRequested'; runToken: string }
@@ -431,6 +518,23 @@ export type AppAction =
   | { type: 'diagnosisFailed'; runToken: string; error: BackendError }
   | { type: 'dismissContinuation' }
   | { type: 'clearDiagnosisRun' }
+  /* refinement (Stage 2) ------------------------------------------------ */
+  | {
+      type: 'setRefinementObjective';
+      objective: RefinementObjectiveName;
+      patch: Partial<RefinementObjectiveSetting>;
+    }
+  | {
+      type: 'refinementStarted';
+      runToken: string;
+      startedAt: number;
+      primaryResultId: string;
+      settings: RefinementSettings;
+    }
+  | { type: 'refinementStopRequested'; runToken: string }
+  | { type: 'refinementStopFailed'; runToken: string }
+  | { type: 'refinementSucceeded'; runToken: string; result: ProjectRefinementResult }
+  | { type: 'refinementFailed'; runToken: string; error: BackendError }
   /* notices and project lifecycle --------------------------------------- */
   | { type: 'showNotice'; message: string }
   | { type: 'dismissNotice' }
@@ -496,6 +600,21 @@ export function runInputKey(state: AppState): string {
     ignoreGaps: config.ignoreGaps,
     benefitOfDoubt: config.giveBenefitOfDoubtToAmbiguousBases,
     minCandidateSize: config.minCandidateSize,
+  });
+}
+
+/**
+ * Everything a primary RESULT depends on: `runInputKey` plus the maximum size.
+ *
+ * Mirrors the backend's `refinement_fingerprint`. Continue may change the
+ * maximum (that is its purpose), but refining a result after the maximum
+ * changed would refine a search the current settings no longer describe, so
+ * refinement is withdrawn until the primary diagnosis is run again.
+ */
+export function refinementInputKey(state: AppState): string {
+  return JSON.stringify({
+    inputs: runInputKey(state),
+    maxCandidateSize: state.molecularDiagnosis.maxCandidateSize,
   });
 }
 
@@ -878,7 +997,10 @@ export function appReducer(state: AppState, action: AppAction): AppState {
           progress: null,
           stopping: false,
           inputKey: action.inputKey,
+          refinementKey: action.refinementKey,
         },
+        // A new primary diagnosis replaces the result any refinement refined.
+        diagnosisRefinement: { status: 'idle' },
       };
 
     case 'diagnosisProgress': {
@@ -891,9 +1013,15 @@ export function appReducer(state: AppState, action: AppAction): AppState {
        * there has to be one.
        */
       const run = state.diagnosisRun;
-      if (run.status !== 'running') return state;
-      if (action.progress.runToken !== run.runToken) return state;
-      return { ...state, diagnosisRun: { ...run, progress: action.progress } };
+      if (run.status === 'running' && action.progress.runToken === run.runToken) {
+        return { ...state, diagnosisRun: { ...run, progress: action.progress } };
+      }
+      // The same rule for a refinement: its own token, and only while it runs.
+      const refinement = state.diagnosisRefinement;
+      if (refinement.status === 'running' && action.progress.runToken === refinement.runToken) {
+        return { ...state, diagnosisRefinement: { ...refinement, progress: action.progress } };
+      }
+      return state;
     }
 
     case 'diagnosisStopRequested': {
@@ -927,6 +1055,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
           result: action.result,
           pendingContinuation: action.result.canContinue ? action.result.resume : null,
           inputKey: run.inputKey,
+          refinementKey: run.refinementKey,
         },
       };
     }
@@ -949,7 +1078,98 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         : state;
 
     case 'clearDiagnosisRun':
-      return { ...state, diagnosisRun: { status: 'idle' } };
+      return { ...state, diagnosisRun: { status: 'idle' }, diagnosisRefinement: { status: 'idle' } };
+
+    /* ---------------------------------------------------------------- */
+    /* Refinement (Stage 2)                                              */
+    /* ---------------------------------------------------------------- */
+
+    case 'setRefinementObjective': {
+      const current = state.refinementSettings[action.objective];
+      const next = { ...current, ...action.patch };
+      if (next.enabled === current.enabled && next.siteCount === current.siteCount) return state;
+      return {
+        ...state,
+        refinementSettings: { ...state.refinementSettings, [action.objective]: next },
+      };
+    }
+
+    case 'refinementStarted': {
+      // Only against a primary result that is on screen, and never twice.
+      const run = state.diagnosisRun;
+      if (run.status !== 'succeeded' || run.result.primaryResultId !== action.primaryResultId) {
+        return state;
+      }
+      if (state.diagnosisRefinement.status === 'running') return state;
+      return {
+        ...state,
+        diagnosisRefinement: {
+          status: 'running',
+          runToken: action.runToken,
+          startedAt: action.startedAt,
+          progress: null,
+          stopping: false,
+          primaryResultId: action.primaryResultId,
+          settings: action.settings,
+          previous: previousRefinement(state.diagnosisRefinement),
+        },
+      };
+    }
+
+    case 'refinementStopRequested': {
+      const refinement = state.diagnosisRefinement;
+      if (
+        refinement.status !== 'running' ||
+        refinement.runToken !== action.runToken ||
+        refinement.stopping
+      ) {
+        return state;
+      }
+      return { ...state, diagnosisRefinement: { ...refinement, stopping: true } };
+    }
+
+    case 'refinementStopFailed': {
+      const refinement = state.diagnosisRefinement;
+      if (refinement.status !== 'running' || refinement.runToken !== action.runToken) return state;
+      return { ...state, diagnosisRefinement: { ...refinement, stopping: false } };
+    }
+
+    /* A refinement's ending applies only to that refinement, by token, and
+       never touches `diagnosisRun`: the primary result always survives. */
+    case 'refinementSucceeded': {
+      const refinement = state.diagnosisRefinement;
+      if (refinement.status !== 'running' || refinement.runToken !== action.runToken) return state;
+      return {
+        ...state,
+        diagnosisRefinement: {
+          status: 'succeeded',
+          primaryResultId: refinement.primaryResultId,
+          settings: refinement.settings,
+          result: action.result,
+        },
+      };
+    }
+
+    case 'refinementFailed': {
+      const refinement = state.diagnosisRefinement;
+      if (refinement.status !== 'running' || refinement.runToken !== action.runToken) return state;
+      return {
+        ...state,
+        diagnosisRefinement:
+          action.error.code === 'RUN_CANCELLED'
+            ? {
+                status: 'cancelled',
+                primaryResultId: refinement.primaryResultId,
+                previous: refinement.previous,
+              }
+            : {
+                status: 'failed',
+                primaryResultId: refinement.primaryResultId,
+                error: action.error,
+                previous: refinement.previous,
+              },
+      };
+    }
 
     /* ---------------------------------------------------------------- */
     /* Notices                                                           */
@@ -1001,6 +1221,7 @@ export function appReducer(state: AppState, action: AppAction): AppState {
         runPresence: EMPTY_PRESENCE,
         fastaScope: initialScope(action.result.sources),
         diagnosisRun: { status: 'idle' },
+        diagnosisRefinement: { status: 'idle' },
         pending: EMPTY_PENDING,
         titleEditingKey: null,
       };

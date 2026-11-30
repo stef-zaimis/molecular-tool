@@ -500,6 +500,73 @@ def run_project_molecular_diagnosis(params: dict[str, Any]) -> dict[str, Any]:
     single = bool(params.get("singleFile", len(file_ids) == 1))
     options = params.get("options")
     resume = params.get("resume")
+
+    return _observed_run(
+        params,
+        kind="run",
+        fields={"focalSetId": set_id, "fastaFileIds": file_ids, "singleFile": single},
+        call=lambda run: project.run_molecular_diagnosis(
+            focal_set_id=set_id,
+            fasta_file_ids=file_ids,
+            single_file=single,
+            options=options if isinstance(options, dict) else {},
+            resume=resume if isinstance(resume, dict) else None,
+            observer=run,
+        ),
+    )
+
+
+def refine_project_molecular_diagnosis(params: dict[str, Any]) -> dict[str, Any]:
+    """
+    Stage 2: Gap / Average similarity refinement of a primary diagnosis.
+
+    Never started by the backend itself: only this explicit request runs it.
+    Same correlation, progress and cancellation as a primary run (`runToken`,
+    `control.cancelRun`), and the same stopped-run semantics: `RUN_CANCELLED`,
+    and only the refinement's own files are removed.
+    """
+    project = current_project()
+    primary_id = _require_str(params, "primaryResultId")
+    set_id = _require_str(params, "focalSetId")
+    file_ids = _require_ids(params, "fastaFileIds")
+    single = bool(params.get("singleFile", len(file_ids) == 1))
+    options = params.get("options")
+    refinement = params.get("refinement")
+
+    return _observed_run(
+        params,
+        kind="refine",
+        fields={
+            "primaryResultId": primary_id,
+            "focalSetId": set_id,
+            "fastaFileIds": file_ids,
+            "refinement": refinement,
+        },
+        call=lambda run: project.refine_molecular_diagnosis(
+            primary_result_id=primary_id,
+            focal_set_id=set_id,
+            fasta_file_ids=file_ids,
+            single_file=single,
+            options=options if isinstance(options, dict) else {},
+            refinement=refinement if isinstance(refinement, dict) else {},
+            observer=run,
+        ),
+    )
+
+
+def _observed_run(
+    params: dict[str, Any],
+    *,
+    kind: str,
+    fields: dict[str, Any],
+    call,
+) -> dict[str, Any]:
+    """
+    One long-running, instrumented, cancellable request.
+
+    Shared by the primary run and the refinement so they report, stop and fail
+    in exactly the same way.
+    """
     token = params.get("runToken")
 
     run = RunDiagnostics(
@@ -508,27 +575,16 @@ def run_project_molecular_diagnosis(params: dict[str, Any]) -> dict[str, Any]:
         cancellations=CANCELLATIONS,
     )
     log_line(
-        "run.start",
+        f"{kind}.start",
         run=run.run_id,
         runToken=run.run_token,
-        focalSetId=set_id,
-        fastaFileIds=file_ids,
-        singleFile=single,
+        **fields,
         environment=environment_snapshot(),
     )
     run.progress(STAGE_STARTING)
 
     try:
-        result = _guard(
-            lambda: project.run_molecular_diagnosis(
-                focal_set_id=set_id,
-                fasta_file_ids=file_ids,
-                single_file=single,
-                options=options if isinstance(options, dict) else {},
-                resume=resume if isinstance(resume, dict) else None,
-                observer=run,
-            )
-        )
+        result = _guard(lambda: call(run))
     except RunCancelled:
         # The user's Stop, honoured. Its own outcome, never a failure: nothing
         # went wrong, and no result of this run is valid.
@@ -538,7 +594,10 @@ def run_project_molecular_diagnosis(params: dict[str, Any]) -> dict[str, Any]:
             stage=run.last_stage,
             elapsedMs=run.elapsed_ms,
         )
-        raise ServiceError(ErrorCode.RUN_CANCELLED, "Analysis stopped.") from None
+        raise ServiceError(
+            ErrorCode.RUN_CANCELLED,
+            "Refinement stopped." if kind == "refine" else "Analysis stopped.",
+        ) from None
     except ServiceError as error:
         # An expected refusal: the code and the stage it happened in, no
         # traceback. The stage is the part that is hard to guess afterwards.
@@ -626,4 +685,5 @@ PROJECT_METHODS = {
     "project.removeFocalEntries": remove_focal_entries,
     "project.focalPresence": focal_presence,
     "project.runMolecularDiagnosis": run_project_molecular_diagnosis,
+    "project.refineMolecularDiagnosis": refine_project_molecular_diagnosis,
 }

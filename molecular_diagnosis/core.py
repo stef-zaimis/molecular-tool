@@ -11,11 +11,19 @@ from molecular_diagnosis.focal import (
     header_matches_focal,
     normalise_focal_strings,
 )
-from molecular_diagnosis.models import DMCResult, FiveSiteResult
+from molecular_diagnosis.models import (
+    OBJECTIVE_AVERAGE,
+    OBJECTIVE_GAP,
+    DMCResult,
+    FiveSiteResult,
+    SiteSubsetObjectiveResult,
+    SiteSubsetSearchResult,
+)
 from molecular_diagnosis.progress import (
     NULL_OBSERVER,
     STAGE_DMC_SEARCH,
     STAGE_FIVE_SITE,
+    STAGE_SITE_OPTIMISATION,
     ProgressTicker,
     RunObserver,
 )
@@ -502,6 +510,266 @@ def find_dmc_information(
     )
 
 
+class SiteSubsetRequestError(ValueError):
+    """
+    A site-subset search that cannot be run as asked.
+
+    Raised BEFORE any work, never by substituting something else: a request for
+    8 sites out of 6 is refused, not quietly answered with 6.
+    """
+
+
+def _resolve_comparison(
+    sequences: dict[str, str],
+    ref_id: str,
+    focal_strings: FocalSelector,
+) -> list[str]:
+    """
+    The sequences `compute_metrics` would have scored, in the same order and by
+    the same test. Order matters: the average sums them in this sequence.
+    """
+    selectors = normalise_focal_strings(focal_strings)
+    return [
+        seq
+        for header, seq in sequences.items()
+        if header != ref_id and not header_matches_focal(header, selectors)
+    ]
+
+
+def _score_columns(
+    sequences: dict[str, str],
+    ref_id: str,
+    sites: list[int],
+    comparison: list[str],
+    diagnostic_states: dict[int, str] | None,
+) -> dict[int, list[float]]:
+    """One score per (candidate site, comparison sequence), in comparison order."""
+    # The reference state per site: the supplied diagnostic states, or the
+    # reference sequence's own bases. Neither varies with the combination.
+    if diagnostic_states is None:
+        reference_sequence = sequences[ref_id]
+        reference_state = {site: reference_sequence[site] for site in sites}
+    else:
+        reference_state = {site: diagnostic_states[site] for site in sites}
+
+    return {
+        site: [score_state(reference_state[site], seq[site]) for seq in comparison]
+        for site in sites
+    }
+
+
+def _traverse_site_subsets(
+    score_column: dict[int, list[float]],
+    sites: list[int],
+    site_count: int,
+    comparison_count: int,
+    *,
+    want_gap: bool,
+    want_average: bool,
+    ticker: ProgressTicker,
+) -> tuple[int, float | None, tuple[int, ...] | None, float | None, tuple[int, ...] | None]:
+    """
+    The exhaustive search itself: every `site_count`-subset of `sites`, in
+    `itertools.combinations` order, the FIRST minimum winning (strict `<`).
+
+    **The arithmetic is deliberately not simplified.** Each similarity is
+    `sum(<the k scores>) / k` and each average `sum(<the similarities>) /
+    count`, both through the BUILTIN `sum`, because CPython 3.12's `sum` applies
+    Neumaier compensation to floats. `zip(*columns)` yields, per comparison
+    sequence, exactly the tuple of scores in combination order that
+    `compute_similarity` sums - for k = 5 that is the same tuple the original
+    `zip(first, second, third, fourth, fifth)` produced, so the five-site
+    results are bit-for-bit unchanged. See `tests/test_five_site.py` and
+    `tests/test_site_subsets.py`.
+
+    An objective that was not asked for is not computed: with only the average
+    wanted no maximum is taken, and vice versa.
+    """
+    tested = 0
+    best_gap_score: float | None = None
+    best_gap_sites: tuple[int, ...] | None = None
+    best_avg_score: float | None = None
+    best_avg_sites: tuple[int, ...] | None = None
+
+    for combo in combinations(sites, site_count):
+        tested += 1
+        ticker.advance()
+
+        # `zip` yields the k scores for one sequence, in combination order -
+        # the order `compute_similarity` summed them in.
+        similarities = [
+            sum(scores) / site_count
+            for scores in zip(*[score_column[site] for site in combo])
+        ]
+
+        if want_gap:
+            max_similarity = max(similarities)
+            if best_gap_score is None or max_similarity < best_gap_score:
+                best_gap_score = max_similarity
+                best_gap_sites = combo
+
+        if want_average:
+            avg_similarity = sum(similarities) / comparison_count
+            if best_avg_score is None or avg_similarity < best_avg_score:
+                best_avg_score = avg_similarity
+                best_avg_sites = combo
+
+    ticker.finish()
+    return tested, best_gap_score, best_gap_sites, best_avg_score, best_avg_sites
+
+
+def _require_site_count(name: str, value: object, available: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise SiteSubsetRequestError(f"The {name} site count must be a whole number.")
+    if value < 1:
+        raise SiteSubsetRequestError(f"The {name} site count must be at least 1.")
+    if value > available:
+        raise SiteSubsetRequestError(
+            f"The {name} optimisation asks for {value} sites, but the primary diagnosis "
+            f"found only {available} unique diagnostic site(s). Choose {available} or fewer."
+        )
+    return value
+
+
+def find_best_site_subsets(
+    sequences: dict[str, str],
+    ref_id: str,
+    sites: list[int],
+    focal_strings: FocalSelector,
+    diagnostic_states: dict[int, str] | None = None,
+    *,
+    gap_site_count: int | None,
+    average_site_count: int | None,
+    observer: RunObserver = NULL_OBSERVER,
+) -> SiteSubsetSearchResult:
+    """
+    Exhaustive Gap and/or Average similarity optimisation over k-site subsets.
+
+    The generalisation of `find_best_five_site_sets`, with each objective's
+    site count chosen independently and either objective optional (`None`
+    disables it). Same comparison set, same reference states, same scoring,
+    same arithmetic, same combination order and tie-breaking - only k varies.
+
+    * Both objectives with the SAME k: one traversal computes both, exactly as
+      the five-site search always did.
+    * Different k: one traversal per objective (gap first).
+    * One objective: the other is never computed.
+
+    Refusals happen before any work: no objective selected, a k below 1, or a k
+    above the number of supplied sites. A k is never substituted.
+
+    The cost is `C(n, k)` combinations per traversal, each scoring every
+    comparison sequence; `combinations_total` reports `C(n, k)` exactly and
+    nothing is capped or sampled.
+    """
+    if gap_site_count is None and average_site_count is None:
+        raise SiteSubsetRequestError(
+            "Neither Gap nor Average similarity optimisation was selected, so there is "
+            "nothing to compute."
+        )
+
+    available = len(sites)
+    if gap_site_count is not None:
+        gap_site_count = _require_site_count("Gap", gap_site_count, available)
+    if average_site_count is not None:
+        average_site_count = _require_site_count(
+            "Average similarity", average_site_count, available
+        )
+
+    comparison = _resolve_comparison(sequences, ref_id, focal_strings)
+
+    # One traversal per distinct k, in a fixed order: gap's k first.
+    plan: list[tuple[int, bool, bool]] = []
+    if gap_site_count is not None and gap_site_count == average_site_count:
+        plan.append((gap_site_count, True, True))
+    else:
+        if gap_site_count is not None:
+            plan.append((gap_site_count, True, False))
+        if average_site_count is not None:
+            plan.append((average_site_count, False, True))
+
+    observer.event(
+        "site_optimisation.start",
+        candidate_sites=available,
+        comparison_sequences=len(comparison),
+        gap_site_count=gap_site_count,
+        average_site_count=average_site_count,
+        traversals=[
+            {"siteCount": k, "gap": gap, "average": avg, "combinations": comb(available, k)}
+            for k, gap, avg in plan
+        ],
+    )
+
+    if not comparison:
+        raise ValueError("No non-focal sequences available for similarity comparison.")
+
+    score_column = _score_columns(sequences, ref_id, sites, comparison, diagnostic_states)
+    comparison_count = len(comparison)
+
+    gap_result: SiteSubsetObjectiveResult | None = None
+    average_result: SiteSubsetObjectiveResult | None = None
+
+    for site_count, want_gap, want_average in plan:
+        total = comb(available, site_count)
+        names = "+".join(
+            name
+            for name, wanted in ((OBJECTIVE_GAP, want_gap), (OBJECTIVE_AVERAGE, want_average))
+            if wanted
+        )
+        ticker = ProgressTicker(
+            observer,
+            STAGE_SITE_OPTIMISATION,
+            total=total,
+            detail=f"{names}:{site_count}",
+            check_every=256,
+        )
+        tested, gap_score, gap_sites, avg_score, avg_sites = _traverse_site_subsets(
+            score_column,
+            sites,
+            site_count,
+            comparison_count,
+            want_gap=want_gap,
+            want_average=want_average,
+            ticker=ticker,
+        )
+        observer.event(
+            "site_optimisation.traversal.end",
+            site_count=site_count,
+            objectives=names,
+            tested=tested,
+        )
+
+        if want_gap:
+            gap_result = SiteSubsetObjectiveResult(
+                objective=OBJECTIVE_GAP,
+                site_count=site_count,
+                candidate_site_count=available,
+                combinations_total=total,
+                combinations_evaluated=tested,
+                best_sites=tuple(gap_sites),
+                best_score=gap_score,
+            )
+        if want_average:
+            average_result = SiteSubsetObjectiveResult(
+                objective=OBJECTIVE_AVERAGE,
+                site_count=site_count,
+                candidate_site_count=available,
+                combinations_total=total,
+                combinations_evaluated=tested,
+                best_sites=tuple(avg_sites),
+                best_score=avg_score,
+            )
+
+    observer.event("site_optimisation.end")
+
+    return SiteSubsetSearchResult(
+        gap=gap_result,
+        average=average_result,
+        candidate_site_count=available,
+        comparison_sequence_count=comparison_count,
+    )
+
+
 def find_best_five_site_sets(
     sequences: dict[str, str],
     ref_id: str,
@@ -511,7 +779,16 @@ def find_best_five_site_sets(
     observer: RunObserver = NULL_OBSERVER,
 ) -> FiveSiteResult:
     """
-    Exhaustive best-of-`C(n, 5)` search.
+    Exhaustive best-of-`C(n, 5)` search, Gap and Average together.
+
+    The legacy combined pipeline's search (`run_pipeline_core`, the Tkinter
+    app, the non-project service method), kept with its exact contract: fewer
+    than five sites returns the empty result without searching, and the
+    `five_site` stage and events are reported as before. The loop is the shared
+    `_traverse_site_subsets` with k = 5 and both objectives, i.e. the one
+    traversal this function always did. The desktop project run no longer calls
+    this: it runs `find_best_site_subsets` as a separate, user-triggered
+    refinement stage.
 
     THE combinatorial cliff in this codebase, and the reason this function
     reports progress: the loop is `C(n, 5)` iterations and each one compares
@@ -547,12 +824,6 @@ def find_best_five_site_sets(
     hand `best_avg_sites` to a different combination. See
     `tests/test_five_site.py`.
     """
-    total_combinations_tested = 0
-    best_gap_score = None
-    best_gap_sites = None
-    best_avg_score = None
-    best_avg_sites = None
-
     if len(sites) < 5:
         return FiveSiteResult(
             total_combinations_tested=0,
@@ -562,14 +833,7 @@ def find_best_five_site_sets(
             best_avg_sites=None,
         )
 
-    # The sequences `compute_metrics` would have scored, in the same order and
-    # by the same test. Order matters: the average sums them in this sequence.
-    selectors = normalise_focal_strings(focal_strings)
-    comparison = [
-        seq
-        for header, seq in sequences.items()
-        if header != ref_id and not header_matches_focal(header, selectors)
-    ]
+    comparison = _resolve_comparison(sequences, ref_id, focal_strings)
 
     total = comb(len(sites), 5)
     observer.event(
@@ -584,49 +848,24 @@ def find_best_five_site_sets(
         # combination instead of inside it.
         raise ValueError("No non-focal sequences available for similarity comparison.")
 
-    # The reference state per site: the supplied diagnostic states, or the
-    # reference sequence's own bases. Neither varies with the combination.
-    if diagnostic_states is None:
-        reference_sequence = sequences[ref_id]
-        reference_state = {site: reference_sequence[site] for site in sites}
-    else:
-        reference_state = {site: diagnostic_states[site] for site in sites}
-
-    # One score per (candidate site, comparison sequence), in comparison order.
-    score_column = {
-        site: [score_state(reference_state[site], seq[site]) for seq in comparison]
-        for site in sites
-    }
-
-    comparison_count = len(comparison)
+    score_column = _score_columns(sequences, ref_id, sites, comparison, diagnostic_states)
     ticker = ProgressTicker(observer, STAGE_FIVE_SITE, total=total, check_every=256)
 
-    for combo in combinations(sites, 5):
-        total_combinations_tested += 1
-        ticker.advance()
-
-        first, second, third, fourth, fifth = [score_column[site] for site in combo]
-        # `zip` yields the five scores for one sequence, in combination order —
-        # the order `compute_similarity` summed them in.
-        similarities = [
-            sum(scores) / 5 for scores in zip(first, second, third, fourth, fifth)
-        ]
-        max_similarity = max(similarities)
-        avg_similarity = sum(similarities) / comparison_count
-
-        if best_gap_score is None or max_similarity < best_gap_score:
-            best_gap_score = max_similarity
-            best_gap_sites = combo
-
-        if best_avg_score is None or avg_similarity < best_avg_score:
-            best_avg_score = avg_similarity
-            best_avg_sites = combo
-
-    ticker.finish()
-    observer.event("five_site.end", tested=total_combinations_tested)
+    tested, best_gap_score, best_gap_sites, best_avg_score, best_avg_sites = (
+        _traverse_site_subsets(
+            score_column,
+            sites,
+            5,
+            len(comparison),
+            want_gap=True,
+            want_average=True,
+            ticker=ticker,
+        )
+    )
+    observer.event("five_site.end", tested=tested)
 
     return FiveSiteResult(
-        total_combinations_tested=total_combinations_tested,
+        total_combinations_tested=tested,
         best_gap_score=best_gap_score,
         best_gap_sites=best_gap_sites,
         best_avg_score=best_avg_score,

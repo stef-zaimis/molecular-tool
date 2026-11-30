@@ -83,6 +83,9 @@ def test_the_stage_names_are_pinned():
         "writing_consensus",
         "writing_workbook",
         "finishing",
+        # Stage 2 (refinement), added with the two-stage workflow.
+        "site_optimisation",
+        "writing_refinement",
     )
 
 

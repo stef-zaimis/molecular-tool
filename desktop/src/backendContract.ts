@@ -54,7 +54,13 @@ export type BackendErrorCode =
   | 'DUPLICATE_HEADER_IN_FILE'
   | 'DUPLICATE_HEADER_ACROSS_FILES'
   | 'INCOMPATIBLE_ALIGNMENT_LENGTHS'
-  | 'FASTA_FILE_LOCKED';
+  | 'FASTA_FILE_LOCKED'
+  /* Stage 2 (refinement) refusals. Each is raised BEFORE any search runs. */
+  | 'REFINE_CONTEXT_UNAVAILABLE'
+  | 'REFINE_INPUTS_CHANGED'
+  | 'REFINE_NOTHING_SELECTED'
+  | 'REFINE_SITE_COUNT_INVALID'
+  | 'REFINE_SETTINGS_INVALID';
 
 export interface BackendError {
   readonly code: BackendErrorCode | string;
@@ -491,7 +497,12 @@ export type DiagnosisProgressStage =
   | 'writing_report'
   | 'writing_consensus'
   | 'writing_workbook'
-  | 'finishing';
+  | 'finishing'
+  /* Stage 2: the Gap / Average similarity search. `detail` names the objective(s)
+     and site count of the traversal in progress: "gap:3", "average:8",
+     "gap+average:5" (one traversal serving both). */
+  | 'site_optimisation'
+  | 'writing_refinement';
 
 /**
  * One live progress notification, arriving while the run's request is still
@@ -515,6 +526,20 @@ export interface DiagnosisProgress {
 }
 
 export interface ProjectDiagnosisResult {
+  /**
+   * Names this PRIMARY result to `project.refineMolecularDiagnosis`. Opaque.
+   *
+   * The backend keeps the run's exact inputs and results under this id (in
+   * memory), so a refinement never ships sequences or diagnostic states
+   * through the renderer. Absent only in stubs that predate the two-stage
+   * workflow; refinement is then simply not offered.
+   */
+  readonly primaryResultId?: string;
+  /** What a refinement of this result would search over. */
+  readonly refinementInputs?: {
+    readonly uniqueSiteCount: number;
+    readonly comparisonSequenceCount: number;
+  };
   readonly focalSetId: string;
   /** The exact headers used as the focal group. Not substrings. */
   readonly focalHeaders: readonly string[];
@@ -534,4 +559,85 @@ export interface ProjectDiagnosisResult {
   readonly dmc: DiagnosisDmcResult;
   readonly canContinue: boolean;
   readonly resume: DiagnosisResumeState | null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Stage 2: refinement (Gap / Average similarity optimisation)        */
+/* ------------------------------------------------------------------ */
+
+/** One objective's setting. A disabled objective's `siteCount` is ignored. */
+export interface RefinementObjectiveSetting {
+  readonly enabled: boolean;
+  /** k: how many of the unique diagnostic sites the subset holds. */
+  readonly siteCount: number;
+}
+
+export interface RefinementSettings {
+  /** Minimise the MAXIMUM (worst-case) similarity to any comparison sequence. */
+  readonly gap: RefinementObjectiveSetting;
+  /** Minimise the AVERAGE similarity to the comparison sequences. */
+  readonly average: RefinementObjectiveSetting;
+}
+
+/**
+ * Refine a completed primary diagnosis. Only ever sent on an explicit click.
+ *
+ * The scope and options are those the PRIMARY run used; the backend recomputes
+ * the input fingerprint from them and from the project database, and refuses
+ * (`REFINE_INPUTS_CHANGED`) if anything differs from the primary run.
+ */
+export interface ProjectRefinementRequest {
+  readonly primaryResultId: string;
+  readonly focalSetId: string;
+  readonly fastaFileIds: readonly string[];
+  readonly singleFile: boolean;
+  readonly options: ProjectDiagnosisRequest['options'];
+  readonly refinement: RefinementSettings;
+  /** Correlation id, exactly as for a primary run; Stop uses it too. */
+  readonly runToken?: string;
+}
+
+export type RefinementObjectiveName = 'gap' | 'average';
+
+export interface RefinementObjectiveResult {
+  readonly objective: RefinementObjectiveName;
+  /** `Gap3`, `Avg5`, ...: the objective and its site count. */
+  readonly label: string;
+  readonly siteCount: number;
+  /** Zero-based sites, in combination order. */
+  readonly sites: readonly number[];
+  /** Zero-based site (as a string key) -> diagnostic state. */
+  readonly states: Readonly<Record<string, string>>;
+  /**
+   * The quantity the search minimised, unrounded: the maximum similarity for
+   * gap, the average similarity for average.
+   */
+  readonly score: number;
+  /** Gap only: `1 - score`. Null for average. */
+  readonly similarityGap: number | null;
+  readonly combinationsEvaluated: number;
+  /** C(n, k). Exact in Python; a JS number may round it above 2^53. */
+  readonly combinationsTotal: number;
+  /** `combinationsEvaluated` as an exact decimal string. Display this one. */
+  readonly combinationsEvaluatedExact?: string;
+  /** `combinationsTotal` as an exact decimal string. Display this one. */
+  readonly combinationsTotalExact?: string;
+  /** True when one traversal computed both objectives (same k). */
+  readonly sharedTraversal: boolean;
+}
+
+export interface ProjectRefinementResult {
+  readonly primaryResultId: string;
+  readonly focalSetId: string;
+  readonly fastaFileIds: readonly string[];
+  readonly referenceHeader: string;
+  readonly uniqueSiteCount: number;
+  readonly comparisonSequenceCount: number;
+  /** Only the requested objectives, gap first. */
+  readonly objectives: readonly RefinementObjectiveResult[];
+  /** Separate from the primary outputs, which a refinement never touches. */
+  readonly outputs: {
+    readonly reportTxt: string;
+    readonly workbookXlsx: string;
+  };
 }

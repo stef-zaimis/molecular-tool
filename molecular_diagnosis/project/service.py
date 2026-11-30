@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -214,6 +215,42 @@ class AnalysisScope:
         return not self.problems
 
 
+@dataclass(frozen=True)
+class PrimaryDiagnosisContext:
+    """
+    Everything a refinement needs from the primary diagnosis that produced it.
+
+    Held by the backend, never shipped through the renderer: the renderer only
+    names it by `result_id`. The sequences are the exact verified dictionary
+    the primary diagnosis analysed (focal + comparison, in scope order), so the
+    refinement's comparison set, reference sequence and reference states are
+    the primary run's own, not a reconstruction.
+    """
+
+    result_id: str
+    focal_set_id: str
+    fasta_file_ids: tuple[str, ...]
+    single_file: bool
+    #: `ProjectService.refinement_fingerprint` of the inputs at primary time.
+    fingerprint: str
+    #: The SHA-256 of each file's content as Stage 1 analysed it, in
+    #: `fasta_file_ids` order. A refinement re-hashes the files themselves and
+    #: compares, because the session's stat-based cache cannot see an edit that
+    #: keeps the size and modification time.
+    file_sha256: tuple[str, ...]
+    sequences: dict[str, str]
+    selector: ExactHeaders
+    ref_id: str
+    unique_sites: tuple[int, ...]
+    states: dict[int, str]
+    source_label: str
+    comparison_summary: str | None
+    #: Report lines describing the primary search's settings.
+    settings: dict[str, object]
+    primary_report: Path
+    primary_workbook: Path
+
+
 class ProjectService:
     def __init__(self, project_dir: str | Path, *, create_if_missing: bool = True) -> None:
         self.project_dir = Path(project_dir)
@@ -240,6 +277,11 @@ class ProjectService:
         self.repository = Repository(con, fts_enabled=fts)
         self.verifier = SourceVerifier(self.repository)
         self.alignments = AlignmentCache()
+        #: The latest successful primary diagnosis, kept so a refinement can
+        #: use EXACTLY its inputs and results. In memory only: a restarted
+        #: backend or a reopened project has none, and refinement is refused
+        #: until the primary diagnosis is run again (see `refine_molecular_diagnosis`).
+        self._primary_context: PrimaryDiagnosisContext | None = None
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -1406,6 +1448,33 @@ class ProjectService:
         encoded = json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")
         return hashlib.sha256(encoded).hexdigest()
 
+    def refinement_fingerprint(
+        self,
+        *,
+        selector: ExactHeaders,
+        comparison: Sequence[str],
+        fasta_file_ids: Sequence[str],
+        single_file: bool,
+        options: dict[str, object],
+    ) -> str:
+        """
+        Everything a primary diagnosis's RESULT depends on.
+
+        `analysis_fingerprint` plus the maximum candidate size: a continuation
+        may raise the maximum, but a primary result refined after the maximum
+        changed would be refining a search the current settings no longer
+        describe. A refinement is refused unless this matches the primary's.
+        """
+        base = self.analysis_fingerprint(
+            selector=selector,
+            comparison=comparison,
+            fasta_file_ids=fasta_file_ids,
+            single_file=single_file,
+            options=options,
+        )
+        material = f"{base}|maxCandidateSize={int(options.get('maxCandidateSize', 2))}"
+        return hashlib.sha256(material.encode("utf-8")).hexdigest()
+
     @staticmethod
     def require_no_overlap(selector: ExactHeaders, comparison: Sequence[str]) -> None:
         """
@@ -1504,7 +1573,17 @@ class ProjectService:
         present somewhere in the scope being analysed, because an absent entry
         silently shrinks the focal group and changes the science without
         telling anyone.
+
+        This is STAGE 1, the primary diagnosis: it does not run the Gap /
+        Average similarity site-subset optimisation. Its outputs are complete
+        on their own; `refine_molecular_diagnosis` is the separate, explicit
+        Stage 2, and the payload's `primaryResultId` is what names this
+        result to it.
         """
+        # A new primary diagnosis supersedes the previous one, whatever its
+        # outcome: a refinement must never be offered against results the
+        # renderer is no longer showing.
+        self._primary_context = None
         from molecular_diagnosis.focal import partition_headers
         from molecular_diagnosis.pipeline import run_pipeline_on_sequences
         from molecular_diagnosis.service.handlers import _dmc_to_payload
@@ -1615,6 +1694,13 @@ class ProjectService:
             for row in (self.repository.get_fasta_file(fid) for fid in fasta_file_ids)
             if row is not None
         ]
+        comparison_summary = (
+            f"explicit, {len(non_focal_headers)} selected specimen(s); other non-focal "
+            "sequences in the selected FASTA scope were not analysed"
+            if comparison
+            else None
+        )
+        source_label = " + ".join(names)
 
         result = run_pipeline_on_sequences(
             observer=observer,
@@ -1623,7 +1709,7 @@ class ProjectService:
             focal_headers=focal_headers,
             non_focal_headers=non_focal_headers,
             alignment_length=scope.alignment_length or 0,
-            source_label=" + ".join(names),
+            source_label=source_label,
             output_dir=self.outputs_dir,
             include_ambiguous_dmc_bd=bool(options.get("giveBenefitOfDoubtToAmbiguousBases", False)),
             include_gappy_consensus_dmc_sites=bool(options.get("ignoreGaps", False)),
@@ -1632,13 +1718,10 @@ class ProjectService:
             start_combination_length=start_length,
             initial_diagnostic_combinations=initial_combos,
             initial_combinations_tested_by_length=initial_tested,
-            comparison_summary=(
-                f"explicit, {len(non_focal_headers)} selected specimen(s); other non-focal "
-                "sequences in the selected FASTA scope were not analysed"
-                if comparison
-                else None
-            ),
+            comparison_summary=comparison_summary,
             sequences_read=len(scope.sequences) if comparison else None,
+            # Stage 1 only: the site-subset optimisation is Stage 2.
+            optimise_five_sites=False,
         )
 
         if observer.cancel_requested:
@@ -1667,7 +1750,52 @@ class ProjectService:
             report=str(result.txt_output_path),
         )
         can_continue = dmc.stop_reason == "reached_maximum_length"
+
+        context = PrimaryDiagnosisContext(
+            result_id=uuid.uuid4().hex,
+            focal_set_id=focal_set_id,
+            fasta_file_ids=tuple(fasta_file_ids),
+            single_file=bool(single_file),
+            fingerprint=self.refinement_fingerprint(
+                selector=selector,
+                comparison=comparison,
+                fasta_file_ids=fasta_file_ids,
+                single_file=single_file,
+                options=options,
+            ),
+            file_sha256=tuple(
+                self._require_file(file_id).indexed_sha256 or "" for file_id in fasta_file_ids
+            ),
+            # A shallow copy: the strings are shared, the mapping is this run's own.
+            sequences=dict(analysis_sequences),
+            selector=selector,
+            ref_id=focal_headers[0],
+            unique_sites=tuple(dmc.unique),
+            states=dict(dmc.states),
+            source_label=source_label,
+            comparison_summary=comparison_summary,
+            settings={
+                "DMC ambiguous-site benefit of doubt": dmc.include_ambiguous_dmc_bd,
+                "DMC gappy consensus sites included": dmc.include_gappy_consensus_dmc_sites,
+                "Minimum combination length": dmc.min_combination_length,
+                "Maximum combination length": dmc.max_combination_length,
+                "Search stopped at combination length": dmc.stopped_at_length,
+                "Stop reason": dmc.stop_reason,
+            },
+            primary_report=Path(result.txt_output_path),
+            primary_workbook=Path(result.xlsx_output_path),
+        )
+        self._primary_context = context
+
         return {
+            # Names this result to `refine_molecular_diagnosis`. Opaque.
+            "primaryResultId": context.result_id,
+            # What a refinement would search over: n unique sites, scored
+            # against this many comparison sequences.
+            "refinementInputs": {
+                "uniqueSiteCount": len(dmc.unique),
+                "comparisonSequenceCount": len(non_focal_headers),
+            },
             "focalSetId": focal_set_id,
             "focalHeaders": list(selector),
             # Empty when the run compared against every non-focal sequence.
@@ -1703,3 +1831,345 @@ class ProjectService:
                 else None
             ),
         }
+
+    # ------------------------------------------------------------------
+    # Stage 2: refinement of a primary diagnosis
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def parse_refinement_settings(raw: object) -> tuple[int | None, int | None]:
+        """
+        `{"gap": {"enabled", "siteCount"}, "average": {"enabled", "siteCount"}}`
+        -> `(gap k or None, average k or None)`.
+
+        Only the SHAPE is checked here; whether a k fits the primary result is
+        decided against the actual number of unique sites. A disabled
+        objective's site count is ignored, never validated or used.
+        """
+        if not isinstance(raw, dict):
+            raise ProjectError(
+                "REFINE_SETTINGS_INVALID", "The refinement settings were not supplied."
+            )
+
+        def one(key: str, name: str) -> int | None:
+            entry = raw.get(key)
+            if entry is None:
+                return None
+            if not isinstance(entry, dict) or not isinstance(entry.get("enabled"), bool):
+                raise ProjectError(
+                    "REFINE_SETTINGS_INVALID",
+                    f"The {name} optimisation setting is malformed.",
+                    detail=repr(entry),
+                )
+            if not entry["enabled"]:
+                return None
+            count = entry.get("siteCount")
+            if isinstance(count, bool) or not isinstance(count, int):
+                raise ProjectError(
+                    "REFINE_SETTINGS_INVALID",
+                    f"The {name} optimisation needs a whole-number site count.",
+                    detail=repr(count),
+                )
+            return count
+
+        return one("gap", "Gap"), one("average", "Average similarity")
+
+    def refine_molecular_diagnosis(
+        self,
+        *,
+        primary_result_id: str,
+        focal_set_id: str,
+        fasta_file_ids: list[str],
+        single_file: bool,
+        options: dict[str, object],
+        refinement: dict[str, object],
+        observer: RunObserver = NULL_OBSERVER,
+    ) -> dict[str, object]:
+        """
+        Stage 2: Gap and/or Average similarity optimisation of a primary result.
+
+        Only ever run on an explicit request. It uses the primary diagnosis's
+        retained context - its exact analysed sequences, reference sequence,
+        unique diagnostic sites and diagnostic states - and nothing the
+        renderer supplies beyond WHICH primary result and WHICH settings.
+
+        Refused, before any search, when:
+
+        * the context is gone (backend restarted, project reopened, or a newer
+          primary diagnosis started): `REFINE_CONTEXT_UNAVAILABLE`;
+        * the focal set, comparison set, file scope, file contents, or any
+          primary search option differs from what the primary ran with:
+          `REFINE_INPUTS_CHANGED`. Sources are re-verified through the same
+          path a run uses, so an edited FASTA is caught here;
+        * nothing is selected, or a site count is below 1 or above the number
+          of unique diagnostic sites: `REFINE_NOTHING_SELECTED` /
+          `REFINE_SITE_COUNT_INVALID`. No other k is substituted.
+
+        Outputs are separate refinement files; the primary report and workbook
+        are never touched. A stop that lands while they are being written lets
+        the writing finish and then removes ONLY this refinement's files.
+        """
+        from molecular_diagnosis.core import SiteSubsetRequestError, find_best_site_subsets
+        from molecular_diagnosis.progress import (
+            STAGE_FINISHING,
+            STAGE_SITE_OPTIMISATION,
+            STAGE_WRITING_REFINEMENT,
+        )
+        from molecular_diagnosis.refinement import (
+            refinement_basenames,
+            write_refinement_text_report,
+            write_refinement_workbook,
+        )
+        from molecular_diagnosis.utils import next_available_filename
+
+        observer.event(
+            "refine.request",
+            primaryResultId=primary_result_id,
+            focalSetId=focal_set_id,
+            files=len(fasta_file_ids),
+            singleFile=single_file,
+            refinement=refinement,
+        )
+
+        context = self._primary_context
+        if context is None or context.result_id != primary_result_id:
+            raise ProjectError(
+                "REFINE_CONTEXT_UNAVAILABLE",
+                "The primary diagnosis this refinement belongs to is no longer available "
+                "(the analysis backend restarted, the project was reopened, or a newer primary "
+                "diagnosis was started). Run Molecular Diagnosis again, then refine it.",
+            )
+
+        gap_k, average_k = self.parse_refinement_settings(refinement)
+        if gap_k is None and average_k is None:
+            raise ProjectError(
+                "REFINE_NOTHING_SELECTED",
+                "Neither Gap nor Average similarity optimisation is enabled, so there is "
+                "nothing to refine.",
+            )
+
+        available = len(context.unique_sites)
+        for name, k in (("Gap", gap_k), ("Average similarity", average_k)):
+            if k is None:
+                continue
+            if k < 1:
+                raise ProjectError(
+                    "REFINE_SITE_COUNT_INVALID",
+                    f"The {name} optimisation needs at least 1 site.",
+                    detail=f"siteCount={k}",
+                )
+            if k > available:
+                raise ProjectError(
+                    "REFINE_SITE_COUNT_INVALID",
+                    f"The {name} optimisation asks for {k} sites, but the primary diagnosis "
+                    f"found only {available} unique diagnostic site(s).",
+                    detail=f"siteCount={k}, uniqueSites={available}",
+                )
+
+        if (
+            focal_set_id != context.focal_set_id
+            or tuple(fasta_file_ids) != context.fasta_file_ids
+            or bool(single_file) != context.single_file
+        ):
+            raise ProjectError(
+                "REFINE_INPUTS_CHANGED",
+                "The focal set or FASTA scope differs from the one the primary diagnosis ran "
+                "on. Run Molecular Diagnosis again before refining.",
+            )
+
+        # The same verification a run performs: a missing source is refused,
+        # and a source whose content changed is re-read and re-indexed, which
+        # changes its recorded SHA-256 and therefore the fingerprint below.
+        with observer.stage(STAGE_VERIFYING_SOURCES, files=len(fasta_file_ids)):
+            for index, file_id in enumerate(fasta_file_ids, start=1):
+                observer.progress(
+                    STAGE_VERIFYING_SOURCES, current=index, total=len(fasta_file_ids)
+                )
+                self.load_alignment(file_id, observer)
+
+        selector = self.focal_selector(focal_set_id)
+        comparison = self.comparison_headers(focal_set_id)
+        current = self.refinement_fingerprint(
+            selector=selector,
+            comparison=comparison,
+            fasta_file_ids=fasta_file_ids,
+            single_file=single_file,
+            options=options,
+        )
+        if current != context.fingerprint:
+            raise ProjectError(
+                "REFINE_INPUTS_CHANGED",
+                "The analysis inputs changed since the primary diagnosis ran (focal set, "
+                "comparison set, FASTA contents or search options), so its results cannot be "
+                "refined. Run Molecular Diagnosis again before refining.",
+            )
+        self._require_same_file_contents(context, observer)
+
+        detail = "+".join(
+            f"{name}:{k}" for name, k in (("gap", gap_k), ("average", average_k)) if k is not None
+        )
+        with observer.stage(
+            STAGE_SITE_OPTIMISATION,
+            uniqueSites=available,
+            gapSiteCount=gap_k,
+            averageSiteCount=average_k,
+        ):
+            observer.progress(STAGE_SITE_OPTIMISATION, current=0, total=None, detail=detail)
+            try:
+                search = find_best_site_subsets(
+                    sequences=context.sequences,
+                    ref_id=context.ref_id,
+                    sites=list(context.unique_sites),
+                    focal_strings=context.selector,
+                    diagnostic_states=context.states,
+                    gap_site_count=gap_k,
+                    average_site_count=average_k,
+                    observer=observer,
+                )
+            except SiteSubsetRequestError as error:
+                # Pre-checked above; kept so the core's refusal can never be
+                # reported as an unexpected failure.
+                raise ProjectError("REFINE_SITE_COUNT_INVALID", str(error)) from error
+
+        report_name, workbook_name = refinement_basenames(search)
+        with observer.stage(STAGE_FINISHING, output_dir=str(self.outputs_dir)):
+            observer.progress(STAGE_FINISHING)
+            report_path = next_available_filename(self.outputs_dir / report_name)
+            workbook_path = next_available_filename(self.outputs_dir / workbook_name)
+
+        written: list[Path] = []
+        try:
+            with observer.stage(STAGE_WRITING_REFINEMENT, path=str(report_path)):
+                observer.progress(STAGE_WRITING_REFINEMENT)
+                written.append(report_path)
+                write_refinement_text_report(
+                    report_path,
+                    result=search,
+                    source_label=context.source_label,
+                    focal_strings=list(context.selector),
+                    ref_id=context.ref_id,
+                    unique_sites=list(context.unique_sites),
+                    states=context.states,
+                    primary_report=context.primary_report,
+                    primary_workbook=context.primary_workbook,
+                    comparison_summary=context.comparison_summary,
+                    settings=context.settings,
+                )
+                written.append(workbook_path)
+                write_refinement_workbook(
+                    workbook_path,
+                    result=search,
+                    sequences=context.sequences,
+                    ref_id=context.ref_id,
+                    focal_strings=context.selector,
+                    diagnostic_states=context.states,
+                )
+        except BaseException:
+            # Never leave half a refinement behind looking like a result. Only
+            # this refinement's own new files; the primary's are untouched.
+            self._remove_outputs(written, observer)
+            raise
+
+        if observer.cancel_requested:
+            self._remove_outputs(written, observer)
+            raise RunCancelled()
+
+        observer.event("refine.complete", report=str(report_path))
+
+        shared = (
+            search.gap is not None
+            and search.average is not None
+            and search.gap.site_count == search.average.site_count
+        )
+        return {
+            "primaryResultId": context.result_id,
+            "focalSetId": context.focal_set_id,
+            "fastaFileIds": list(context.fasta_file_ids),
+            "referenceHeader": context.ref_id,
+            "uniqueSiteCount": search.candidate_site_count,
+            "comparisonSequenceCount": search.comparison_sequence_count,
+            "objectives": [
+                {
+                    "objective": objective.objective,
+                    "label": objective.label,
+                    "siteCount": objective.site_count,
+                    "sites": list(objective.best_sites),
+                    "states": {
+                        str(site): context.states[site] for site in objective.best_sites
+                    },
+                    # The minimised quantity, unrounded.
+                    "score": objective.best_score,
+                    "similarityGap": (
+                        1 - objective.best_score if objective.objective == "gap" else None
+                    ),
+                    "combinationsEvaluated": objective.combinations_evaluated,
+                    "combinationsTotal": objective.combinations_total,
+                    # The same counts as decimal strings: a JSON number above
+                    # 2^53 is rounded when the renderer parses it, a string is not.
+                    "combinationsEvaluatedExact": str(objective.combinations_evaluated),
+                    "combinationsTotalExact": str(objective.combinations_total),
+                    "sharedTraversal": shared,
+                }
+                for objective in search.objectives
+            ],
+            "outputs": {
+                "reportTxt": str(report_path),
+                "workbookXlsx": str(workbook_path),
+            },
+        }
+
+    def _require_same_file_contents(
+        self, context: PrimaryDiagnosisContext, observer: RunObserver
+    ) -> None:
+        """
+        Refuse unless every file's bytes on disk are the ones Stage 1 analysed.
+
+        `load_alignment` trusts a file verified earlier in the session while
+        its size and modification time are unchanged, which is right for
+        interactive use but cannot see an edit that preserves both (a tool that
+        restores timestamps, a same-length substitution). A refinement is
+        separated from its primary diagnosis by arbitrary time, so it hashes
+        the files themselves. On a mismatch the session's verification and
+        cached alignment for that file are dropped, so running Stage 1 again
+        reads and re-indexes the real contents.
+        """
+        with observer.stage(STAGE_VERIFYING_SOURCES, files=len(context.fasta_file_ids), hash=True):
+            for index, (file_id, expected) in enumerate(
+                zip(context.fasta_file_ids, context.file_sha256), start=1
+            ):
+                observer.progress(
+                    STAGE_VERIFYING_SOURCES,
+                    current=index,
+                    total=len(context.fasta_file_ids),
+                    detail="content",
+                )
+                row = self._require_file(file_id)
+                try:
+                    digest, _size, _mtime = hash_file(row.source_path)
+                except SourceChangedDuringRead:
+                    digest = None
+                except OSError as error:
+                    raise ProjectError(
+                        "SOURCE_UNAVAILABLE",
+                        f"{row.display_name} could not be read, so it cannot be refined.",
+                        detail=str(error),
+                    ) from error
+                if digest != expected:
+                    self.verifier.forget(file_id)
+                    self.alignments.invalidate(file_id)
+                    observer.event("refine.content_changed", file=row.display_name)
+                    raise ProjectError(
+                        "REFINE_INPUTS_CHANGED",
+                        f"The contents of {row.display_name} differ from the version the "
+                        "primary diagnosis analysed. Run Molecular Diagnosis again before "
+                        "refining.",
+                        detail=row.source_path,
+                    )
+
+    @staticmethod
+    def _remove_outputs(paths: Sequence[Path], observer: RunObserver) -> None:
+        for path in paths:
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError as error:
+                observer.event("refine.cleanup_failed", path=str(path), error=str(error))

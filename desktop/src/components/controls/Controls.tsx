@@ -168,6 +168,7 @@ interface NumberSpinnerProps {
   readonly min?: number;
   readonly max?: number;
   readonly ariaLabel: string;
+  readonly disabled?: boolean;
 }
 
 /**
@@ -184,11 +185,12 @@ export function NumberSpinner({
   min = 1,
   max = 20,
   ariaLabel,
+  disabled = false,
 }: NumberSpinnerProps): JSX.Element {
   const clamp = (next: number) => Math.min(max, Math.max(min, next));
 
   return (
-    <div className="spinner">
+    <div className={`spinner${disabled ? ' is-disabled' : ''}`}>
       <input
         className="spinner__input"
         type="number"
@@ -196,6 +198,7 @@ export function NumberSpinner({
         value={Number.isFinite(value) ? value : ''}
         min={min}
         max={max}
+        disabled={disabled}
         aria-label={ariaLabel}
         onChange={(event) => {
           const parsed = Number.parseInt(event.target.value, 10);
@@ -209,7 +212,7 @@ export function NumberSpinner({
           className="spinner__hit spinner__hit--up"
           aria-label={`Increase ${ariaLabel}`}
           tabIndex={-1}
-          disabled={value >= max}
+          disabled={disabled || value >= max}
           onClick={() => onChange(clamp(value + 1))}
         />
         <button
@@ -217,7 +220,7 @@ export function NumberSpinner({
           className="spinner__hit spinner__hit--down"
           aria-label={`Decrease ${ariaLabel}`}
           tabIndex={-1}
-          disabled={value <= min}
+          disabled={disabled || value <= min}
           onClick={() => onChange(clamp(value - 1))}
         />
       </span>

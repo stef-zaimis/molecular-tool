@@ -227,8 +227,10 @@ Note the ordering at `pipeline.py:231-249`: both output paths are reserved *befo
    again inside `runDiagnosis`, not just on the button.
 7. **Run** calls `project.runMolecularDiagnosis` with the focal set id and the
    scope file ids. The service re-reads and verifies the linked files, then
-   calls the same `pipeline.run_pipeline_core` the Tkinter app calls, writing
-   into the project's `outputs/` directory.
+   calls `pipeline.run_pipeline_on_sequences` (the body `run_pipeline_core`
+   also uses) as the PRIMARY stage only, writing into the project's
+   `outputs/` directory. The Gap / Average similarity optimisation is a
+   separate, user-started Stage 2: see section 19.
 
 ### Call graph (live code)
 
@@ -1495,3 +1497,77 @@ An optional list of exact headers saved WITH a focal set (no separate library).
   with `scrollbar-gutter: stable`, so the whole column clears the scrollbar.
 * Tests: `tests/test_run_cancellation.py` (including a real subprocess Stop),
   `desktop/src/app/state/runControl.test.ts`, `desktop/src/app/runStop.test.tsx`.
+
+---
+
+## 19. TWO-STAGE MOLECULAR DIAGNOSIS: PRIMARY, THEN OPTIONAL REFINEMENT
+
+The desktop project run used to run the exhaustive Gap5/Avg5 search before any
+output was written. It is now two independently executable stages.
+
+* **Stage 1, primary** (`project.runMolecularDiagnosis`): consensus, DMC
+  search, continuation, focal/comparison handling exactly as before, via
+  `run_pipeline_on_sequences(..., optimise_five_sites=False)`. The report
+  replaces the 5-site lines with an explicit "not computed in this primary
+  diagnosis" statement; the workbook holds only `Full`. Its payload carries
+  `primaryResultId` and `refinementInputs {uniqueSiteCount,
+  comparisonSequenceCount}`.
+* **Stage 2, refinement** (`project.refineMolecularDiagnosis`): only on the
+  user's click. Gap (minimise the maximum similarity) and Average (minimise
+  the mean similarity) are each optional with their own k; defaults are both,
+  k = 5 (the old behaviour). `core.find_best_site_subsets` generalises the
+  five-site loop: same comparison set, reference states, `score_state` table,
+  builtin `sum()` arithmetic (section 16), `itertools.combinations` order and
+  first-minimum tie-breaking. Equal k -> one traversal for both; different k ->
+  one per objective; a disabled objective is never computed. k < 1 or k > n is
+  refused (`REFINE_SITE_COUNT_INVALID`), never substituted; `C(n,k)` is
+  reported and nothing is capped. Outputs are separate:
+  `DMCs_refinement_<labels>.txt` and `comparison_refinement_<labels>.xlsx`
+  (sheets `Gap3`, `Avg5`, ...); primary files are never touched.
+* **Context.** `ProjectService` keeps the latest successful primary result in
+  memory (`PrimaryDiagnosisContext`: the exact analysed sequences, reference,
+  selector, unique sites, diagnostic states). The renderer only names it by id.
+  A refinement re-verifies the sources (`load_alignment`) and recomputes
+  `refinement_fingerprint` (= `analysis_fingerprint` + maximum size) from the
+  database and the request; any difference is `REFINE_INPUTS_CHANGED`. A new
+  primary run (whatever its outcome), a reopened project or a restarted
+  backend drops the context: `REFINE_CONTEXT_UNAVAILABLE`, "run it again".
+* **Stopping.** Same `runToken` / `control.cancelRun` path; progress stages
+  `site_optimisation` (detail `gap:3`, `average:8`, `gap+average:5`) and
+  `writing_refinement`. A stop or a writer failure removes only the
+  refinement's own files; the primary result and its context survive.
+* **Unchanged on purpose:** `run_pipeline_core`, the Tkinter GUI and the
+  non-project `runMolecularDiagnosis` method still run the five-site search
+  inline and write byte-identical output (`tests/test_parity.py`).
+* **Renderer:** `diagnosisRefinement` is its own slice beside `diagnosisRun`,
+  so nothing a refinement does can replace the primary result; progress is
+  routed by token. `refinementInputKey` (= `runInputKey` + maximum size)
+  withdraws Refine when inputs change; a new primary run clears the
+  refinement. `RefinementPanel` renders under the run panel only after a
+  primary result exists. A later refinement that runs, fails or is stopped
+  keeps the last successful one listed (`previous`); its files are never
+  touched, and a repeat with the same settings gets new numbered files.
+* **Workload.** `estimateRefinementWork` gives the exact combinations and
+  site scores (C(n,k) x k x comparison sequences, per traversal) and a ROUGH
+  duration (`SITE_SCORES_PER_SECOND`). Over `WARN_AFTER_SECONDS` the panel
+  warns; over `CONFIRM_AFTER_SECONDS` Refine asks to confirm first. Nothing is
+  capped, sampled or approximated.
+* **Panel.** `RefinementPanel` is a configuration section (REFINEMENT in the
+  label column, objective rows like SELECT PARAMETERS), not a result box. Zero
+  unique sites: one explanation, no objective controls (and the Continue link
+  when the primary search can continue). An impossible k stays visible and is
+  explained under its row; the other objective can still run alone. Refine is
+  refused while the focal-set draft is dirty (`DRAFT_DIRTY_REASON`): a
+  refinement uses the SAVED membership Stage 1 ran with.
+* **File contents.** Stage 1 records each file's SHA-256 in the context;
+  Stage 2 re-hashes the files on disk (`_require_same_file_contents`), because
+  the session's stat-based verification cannot see an edit that keeps size and
+  mtime. A mismatch is `REFINE_INPUTS_CHANGED` and drops that file's session
+  verification and cached alignment, so rerunning Stage 1 reads the real bytes.
+* **Exact counts.** Objective payloads carry `combinations*Exact` decimal
+  strings beside the JSON numbers; the renderer displays those and computes
+  progress totals as exact BigInt C(n, k).
+* Tests: `tests/test_site_subsets.py` (core, against `compute_metrics`),
+  `tests/test_refinement.py` (service, RPC, real subprocess),
+  `desktop/src/app/state/refinement.test.ts`,
+  `desktop/src/app/refinementFlow.test.tsx`.

@@ -195,3 +195,238 @@
 .run-panel__dismiss:hover {
   background: var(--c-bg-hover);
 }
+
+/*
+ * Stage labels: "Primary diagnosis" over the primary result and
+ * "Refinement (optional)" over Stage 2, so the two can never be confused.
+ */
+.run-panel__section-label {
+  margin: 0 0 6px;
+  font-size: var(--fs-tooltip);
+  line-height: 1.2;
+  color: var(--c-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.run-panel__detail--lead {
+  margin-top: 0;
+}
+
+.run-panel__stop--small {
+  height: 34px;
+  padding: 0 14px;
+  font-size: var(--fs-tooltip);
+}
+
+/* ---------------------------------------------------------------- */
+/* Refinement (Stage 2)                                               */
+/* ---------------------------------------------------------------- */
+
+/*
+ * A configuration section in the screen's own idiom: a section label in the
+ * label column beside rows of controls, like SELECT PARAMETERS. Deliberately
+ * NOT a filled result box, so it never reads as part of the primary diagnosis
+ * above it. Its results, when there are any, are result boxes.
+ */
+.refine {
+  display: flex;
+  align-items: flex-start;
+  margin-top: 56px;
+  padding-right: 36px;
+  max-width: var(--w-left-panel);
+}
+
+.refine__heading {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  flex: 0 0 var(--w-label-column);
+  width: var(--w-label-column);
+  padding-top: 3px;
+}
+
+.refine__title {
+  font-size: var(--fs-base);
+  line-height: 1;
+  color: var(--c-text);
+  white-space: nowrap;
+}
+
+.refine__subtitle {
+  margin-top: 6px;
+  font-size: var(--fs-tooltip);
+  line-height: 1;
+  color: var(--c-muted);
+}
+
+.refine__body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-left: var(--gap-label-field);
+}
+
+/*
+ * Two objectives, one grid: the names share a column, so both site-count
+ * fields line up, and each note sits under its own field.
+ */
+.refine__objectives {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  column-gap: 26px;
+  row-gap: 6px;
+}
+
+.refine__objective {
+  display: contents;
+}
+
+.refine__objective-name {
+  grid-column: 1;
+  display: flex;
+  align-items: center;
+}
+
+.refine__objective-sites {
+  grid-column: 2;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* Under its own row, indented to the objective's name (past the checkbox). */
+.refine__objective-note {
+  grid-column: 1 / -1;
+  min-height: 4px;
+  margin-left: calc(var(--size-checkbox) + 19px);
+}
+
+/* `display: contents` keeps the DOM siblings, so the second objective's cells can be spaced. */
+.refine__objective + .refine__objective > .refine__objective-name,
+.refine__objective + .refine__objective > .refine__objective-sites {
+  margin-top: 12px;
+}
+
+.refine__objective.is-off .refine__objective-sites .spinner,
+.refine__objective.is-off .refine__unit {
+  opacity: 0.5;
+}
+
+.refine__unit {
+  font-size: var(--fs-tooltip);
+  color: var(--c-muted);
+}
+
+.refine__note {
+  margin: 0;
+  font-size: var(--fs-tooltip);
+  line-height: 1.35;
+  color: var(--c-muted);
+}
+
+.refine__note--problem {
+  color: var(--c-token-nomatch);
+}
+
+.refine__search {
+  margin: 18px 0 0;
+  font-size: var(--fs-tooltip);
+  line-height: 1.35;
+  color: var(--c-muted);
+}
+
+.refine__search--long {
+  color: var(--c-text);
+}
+
+.refine__long {
+  color: var(--c-token-elsewhere);
+}
+
+.refine__actions {
+  margin-top: 14px;
+}
+
+/* The live line takes its own row under Refine / Stop rather than wrapping beside them. */
+.refine__progress {
+  flex-basis: 100%;
+}
+
+/* Like the live line: its own row under the button, never a narrow column beside it. */
+.refine__reason {
+  flex-basis: 100%;
+}
+
+.refine__confirm {
+  margin-top: 14px;
+  padding: 10px 14px;
+  background: var(--c-surface);
+}
+
+.refine__confirm .run-panel__detail {
+  margin: 0 0 10px;
+}
+
+.refine__unavailable,
+.refine__outcome {
+  margin: 0;
+  font-size: var(--fs-tooltip);
+  line-height: 1.35;
+  color: var(--c-muted);
+}
+
+.refine__unavailable {
+  padding-top: 6px;
+}
+
+.refine__unavailable p,
+.refine__outcome p {
+  margin: 0;
+}
+
+.refine__unavailable p + p,
+.refine__outcome p + p {
+  margin-top: 6px;
+}
+
+.refine__outcome {
+  margin-top: 12px;
+}
+
+.refine__outcome--error {
+  color: var(--c-token-nomatch);
+}
+
+.refine__outcome-note {
+  color: var(--c-muted);
+}
+
+.refine__result {
+  margin-top: 14px;
+}
+
+/* An earlier successful refinement, still on disk: shown, but quieter. */
+.refine__result--previous {
+  opacity: 0.8;
+}
+
+.spinner.is-disabled {
+  opacity: 0.55;
+}
+
+.refine__objective-results {
+  margin: 4px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.refine__objective-results li {
+  margin-top: 6px;
+}
+
+.refine__label {
+  color: var(--c-text);
+  font-weight: normal;
+}

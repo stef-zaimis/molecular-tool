@@ -12,15 +12,24 @@ import {
   activeDraft as selectActiveDraft,
   appReducer,
   createInitialState,
+  refinementInputKey,
   runInputKey,
   scopeFileIds,
   selectedFileId,
 } from './projectState';
 import type { AppAction, AppState } from './projectState';
 import type { FocalDraft, HeaderListKind } from './focalDrafts';
-import { headersOf, lockBlockedReason, normaliseHeaders, saveRequestFor } from './focalDrafts';
+import {
+  headersOf,
+  isDirty,
+  lockBlockedReason,
+  normaliseHeaders,
+  saveRequestFor,
+} from './focalDrafts';
 import { evaluateRunGate } from './runGate';
 import type { RunGate } from './runGate';
+import { evaluateRefineGate } from './refinement';
+import type { RefineGate } from './refinement';
 import type { DiagnosisResumeState, FastaCandidate } from '../../backendContract';
 import { desktop } from '../desktopApi';
 import type { DesktopApi } from '../../preload';
@@ -88,6 +97,23 @@ interface ProjectContextValue {
    * shapes the search has changed since the run that produced it.
    */
   readonly continuationCurrent: boolean;
+
+  /* ---- refinement (Stage 2) ------------------------------------------ */
+
+  /** Whether a refinement may start, and why not. Explains; the backend enforces. */
+  readonly refineGate: RefineGate;
+  /**
+   * Refine the primary result on screen with the current refinement settings.
+   * Only ever called from the user's click; nothing starts it automatically.
+   */
+  readonly refineDiagnosis: () => Promise<void>;
+  /** Ask the refinement in flight to stop. The primary result is unaffected. */
+  readonly stopRefinement: () => Promise<void>;
+  /**
+   * Whether the primary result on screen still belongs to the current inputs
+   * (maximum size included). False withdraws refinement until Stage 1 reruns.
+   */
+  readonly refinementCurrent: boolean;
 
   /* ---- persistent project ------------------------------------------ */
 
@@ -708,7 +734,10 @@ export function ProjectProvider({ children }: { children: ReactNode }): JSX.Elem
         presence: state.runPresence,
         singleFileScope: state.fastaScope.kind === 'file',
         scopeSources,
-        running: state.diagnosisRun.status === 'running',
+        // A refinement occupies the backend just as a primary run does.
+        running:
+          state.diagnosisRun.status === 'running' ||
+          state.diagnosisRefinement.status === 'running',
       }),
     [
       activeDraft,
@@ -716,6 +745,7 @@ export function ProjectProvider({ children }: { children: ReactNode }): JSX.Elem
       state.fastaScope.kind,
       scopeSources,
       state.diagnosisRun.status,
+      state.diagnosisRefinement.status,
     ],
   );
 
@@ -737,6 +767,31 @@ export function ProjectProvider({ children }: { children: ReactNode }): JSX.Elem
   const inputKey = useMemo(() => runInputKey(state), [state]);
   const continuationCurrent =
     state.diagnosisRun.status === 'succeeded' && state.diagnosisRun.inputKey === inputKey;
+
+  /* The inputs a primary RESULT is bound to; see `refinementInputKey`. */
+  const refinementKey = useMemo(() => refinementInputKey(state), [state]);
+  const refinementCurrent =
+    state.diagnosisRun.status === 'succeeded' &&
+    state.diagnosisRun.refinementKey === refinementKey;
+
+  const refineGate = useMemo(() => {
+    const run = state.diagnosisRun;
+    const primary = run.status === 'succeeded' ? run.result : null;
+    return evaluateRefineGate({
+      settings: state.refinementSettings,
+      uniqueSiteCount: primary?.refinementInputs?.uniqueSiteCount ?? null,
+      primaryAvailable: Boolean(primary?.primaryResultId),
+      inputsCurrent: refinementCurrent,
+      draftDirty: isDirty(activeDraft),
+      busy: state.diagnosisRefinement.status === 'running',
+    });
+  }, [
+    state.diagnosisRun,
+    state.refinementSettings,
+    state.diagnosisRefinement.status,
+    refinementCurrent,
+    activeDraft,
+  ]);
 
   const runDiagnosis = useCallback(
     async (resume: DiagnosisResumeState | null = null) => {
@@ -799,6 +854,7 @@ export function ProjectProvider({ children }: { children: ReactNode }): JSX.Elem
         runToken,
         startedAt: Date.now(),
         inputKey,
+        refinementKey,
       });
 
       const response = await desktop().project.runMolecularDiagnosis({
@@ -826,6 +882,7 @@ export function ProjectProvider({ children }: { children: ReactNode }): JSX.Elem
       runGate,
       continuationCurrent,
       inputKey,
+      refinementKey,
       activeDraft.persistedId,
       state.molecularDiagnosis,
       state.fastaScope.kind,
@@ -850,6 +907,91 @@ export function ProjectProvider({ children }: { children: ReactNode }): JSX.Elem
     // settles with RUN_CANCELLED, and that is what ends it.
   }, [state.diagnosisRun]);
 
+  /*
+   * Two clicks before the re-render that disables the button would both see
+   * the open gate. The reducer ignores the second start, but its request would
+   * still reach the backend and write a second set of files. This ref is set
+   * synchronously, so at most one refinement request is ever in flight.
+   */
+  const refineInFlight = useRef(false);
+
+  const refineDiagnosis = useCallback(async () => {
+    // The whole gate again, for the same reason as `runDiagnosis`.
+    if (!refineGate.canRefine) {
+      if (refineGate.reason) dispatch({ type: 'showNotice', message: refineGate.reason });
+      return;
+    }
+    const run = state.diagnosisRun;
+    if (run.status !== 'succeeded' || !run.result.primaryResultId) return;
+    if (refineInFlight.current) return;
+    refineInFlight.current = true;
+    try {
+      const primary = run.result;
+      const primaryResultId = run.result.primaryResultId;
+      const settings = state.refinementSettings;
+      const config = state.molecularDiagnosis;
+
+      const runToken = nextRunToken();
+      dispatch({
+        type: 'refinementStarted',
+        runToken,
+        startedAt: Date.now(),
+        primaryResultId,
+        settings,
+      });
+
+      /*
+       * Names the PRIMARY run's scope. The gate has established the current
+       * inputs still equal it; the backend checks again against a fingerprint
+       * of the real inputs and refuses on any difference.
+       */
+      const response = await desktop().project.refineMolecularDiagnosis({
+        primaryResultId,
+        focalSetId: primary.focalSetId,
+        fastaFileIds: primary.fastaFileIds,
+        singleFile: state.fastaScope.kind === 'file',
+        runToken,
+        options: {
+          ignoreGaps: config.ignoreGaps,
+          giveBenefitOfDoubtToAmbiguousBases: config.giveBenefitOfDoubtToAmbiguousBases,
+          minCandidateSize: config.minCandidateSize,
+          maxCandidateSize: config.maxCandidateSize,
+        },
+        refinement: settings,
+      });
+
+      if (response.ok) {
+        dispatch({ type: 'refinementSucceeded', runToken, result: response.result });
+      } else {
+        dispatch({ type: 'refinementFailed', runToken, error: response.error });
+      }
+    } finally {
+      refineInFlight.current = false;
+    }
+  }, [
+    refineGate,
+    state.diagnosisRun,
+    state.refinementSettings,
+    state.molecularDiagnosis,
+    state.fastaScope.kind,
+  ]);
+
+  const stopRefinement = useCallback(async () => {
+    const refinement = state.diagnosisRefinement;
+    if (refinement.status !== 'running' || refinement.stopping) return;
+    const { runToken } = refinement;
+    dispatch({ type: 'refinementStopRequested', runToken });
+
+    const response = await desktop().project.cancelDiagnosis(runToken);
+    if (!response.ok) {
+      dispatch({ type: 'refinementStopFailed', runToken });
+      dispatch({
+        type: 'showNotice',
+        message: `The refinement could not be stopped: ${response.error.message}`,
+      });
+    }
+  }, [state.diagnosisRefinement]);
+
   const sourceViews = useMemo(
     () => describeSources(state.sources.items, state.sources.activity),
     [state.sources.items, state.sources.activity],
@@ -870,6 +1012,10 @@ export function ProjectProvider({ children }: { children: ReactNode }): JSX.Elem
       runDiagnosis,
       stopDiagnosis,
       continuationCurrent,
+      refineGate,
+      refineDiagnosis,
+      stopRefinement,
+      refinementCurrent,
       sourceViews,
       sourceBanner: sourceBannerMessage(sourceViews),
       openProject,
@@ -897,6 +1043,10 @@ export function ProjectProvider({ children }: { children: ReactNode }): JSX.Elem
       runDiagnosis,
       stopDiagnosis,
       continuationCurrent,
+      refineGate,
+      refineDiagnosis,
+      stopRefinement,
+      refinementCurrent,
       sourceViews,
       openProject,
       createProject,

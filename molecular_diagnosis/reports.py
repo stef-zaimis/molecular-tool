@@ -7,6 +7,31 @@ from molecular_diagnosis.focal import focal_label
 from molecular_diagnosis.models import DMCResult, FiveSiteResult, PunishmentResult
 
 
+#: What a primary-stage report says in place of the Gap5/Avg5 sections.
+PRIMARY_ONLY_REFINEMENT_NOTE = (
+    "Site-subset refinement (Gap / Average similarity optimisation):\n"
+    "Not computed in this primary diagnosis. It is run only on request, as a separate "
+    "refinement of the unique diagnostic sites listed above, and is written to its own "
+    "refinement report and workbook. Nothing in this report is a Gap or Average similarity "
+    "optimisation result.\n\n"
+)
+
+
+def _write_five_site_sections(file, five_site_result: FiveSiteResult, states: dict[int, str]) -> None:
+    """The legacy combined pipeline's Gap5/Avg5 sections, byte-for-byte as before."""
+    file.write("5-site diagnosis (for similarity gap optimisation):\n")
+    if five_site_result.best_gap_sites is None:
+        file.write("Not computed: fewer than 5 unique diagnostic sites.\n\n")
+    else:
+        file.write(format_diag_from_states(five_site_result.best_gap_sites, states) + "\n\n")
+
+    file.write("5-site diagnosis (for average similarity optimisation):\n")
+    if five_site_result.best_avg_sites is None:
+        file.write("Not computed: fewer than 5 unique diagnostic sites.\n\n")
+    else:
+        file.write(format_diag_from_states(five_site_result.best_avg_sites, states) + "\n\n")
+
+
 def format_combo(
     combo: tuple[int, ...],
     states: dict[int, str],
@@ -25,11 +50,20 @@ def write_text_report(
     non_focal_headers: list[str],
     ref_id: str,
     dmc: DMCResult,
-    five_site_result: FiveSiteResult,
+    five_site_result: FiveSiteResult | None,
     punishment_result: PunishmentResult | None = None,
     comparison_summary: str | None = None,
     sequences_read: int | None = None,
 ) -> None:
+    """
+    The primary Molecular Diagnosis report.
+
+    `five_site_result` is the legacy combined pipeline's Gap5/Avg5 search, and
+    is written exactly as before when supplied. `None` means the run was the
+    PRIMARY stage of the two-stage workflow: no site-subset optimisation was
+    computed, and the report says so in place of the five-site lines rather
+    than printing anything that could be read as a Gap or Average result.
+    """
     output_path = Path(output_path)
     sites = dmc.unique
 
@@ -95,7 +129,15 @@ def write_text_report(
         file.write(f"1-site diagnoses found: {len(dmc.single)}\n")
         file.write(f"2-site diagnostic combinations recovered: {len(dmc.pairs)}\n")
         file.write(f"Unique sites participating in recovered diagnostic combinations: {len(sites)}\n")
-        file.write(f"5-site combinations tested: {five_site_result.total_combinations_tested}\n\n")
+        if five_site_result is not None:
+            file.write(
+                f"5-site combinations tested: {five_site_result.total_combinations_tested}\n\n"
+            )
+        else:
+            file.write(
+                "Gap / Average similarity site-subset optimisation: not computed in this "
+                "primary diagnosis\n\n"
+            )
 
         file.write("Diagnostic combinations by length:\n")
 
@@ -118,29 +160,10 @@ def write_text_report(
         file.write(f"Full diagnosis ({len(sites)} sites):\n")
         file.write(format_diag_from_states(sites, dmc.states) + "\n\n")
 
-        file.write("5-site diagnosis (for similarity gap optimisation):\n")
-        if five_site_result.best_gap_sites is None:
-            file.write("Not computed: fewer than 5 unique diagnostic sites.\n\n")
+        if five_site_result is None:
+            file.write(PRIMARY_ONLY_REFINEMENT_NOTE)
         else:
-            file.write(
-                format_diag_from_states(
-                    five_site_result.best_gap_sites,
-                    dmc.states,
-                )
-                + "\n\n"
-            )
-
-        file.write("5-site diagnosis (for average similarity optimisation):\n")
-        if five_site_result.best_avg_sites is None:
-            file.write("Not computed: fewer than 5 unique diagnostic sites.\n\n")
-        else:
-            file.write(
-                format_diag_from_states(
-                    five_site_result.best_avg_sites,
-                    dmc.states,
-                )
-                + "\n\n"
-            )
+            _write_five_site_sections(file, five_site_result, dmc.states)
 
         if punishment_result is not None:
             file.write("Punishment summary:\n")

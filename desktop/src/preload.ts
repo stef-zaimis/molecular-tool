@@ -16,6 +16,8 @@ import type {
   OpenProjectResult,
   ProjectDiagnosisRequest,
   ProjectDiagnosisResult,
+  ProjectRefinementRequest,
+  ProjectRefinementResult,
   ProjectMetadata,
   RelinkResult,
   ResolveFocalAddQueryResult,
@@ -322,6 +324,18 @@ const desktopApi = {
       request: ProjectDiagnosisRequest,
     ): Promise<BackendResult<ProjectDiagnosisResult>> =>
       ipcRenderer.invoke('project:run-molecular-diagnosis', request),
+
+    /**
+     * Stage 2: Gap / Average similarity refinement of a primary result.
+     *
+     * Never called except from an explicit user action. Progress arrives on
+     * the same `onDiagnosisProgress` channel, tagged with this request's
+     * `runToken`, and `cancelDiagnosis(runToken)` stops it.
+     */
+    refineMolecularDiagnosis: (
+      request: ProjectRefinementRequest,
+    ): Promise<BackendResult<ProjectRefinementResult>> =>
+      ipcRenderer.invoke('project:refine-molecular-diagnosis', request),
 
     /**
      * Ask the run with this token to stop.

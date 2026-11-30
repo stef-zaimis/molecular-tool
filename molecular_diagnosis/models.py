@@ -44,6 +44,60 @@ class FiveSiteResult:
     best_avg_sites: tuple[int, ...] | None
 
 
+#: The two site-subset objectives. Strings, because they cross the service
+#: boundary unchanged and name the refinement outputs.
+OBJECTIVE_GAP = "gap"
+OBJECTIVE_AVERAGE = "average"
+
+#: Short prefix used in sheet names and labels: Gap3, Avg5, Gap8, ...
+OBJECTIVE_LABEL_PREFIX = {OBJECTIVE_GAP: "Gap", OBJECTIVE_AVERAGE: "Avg"}
+
+
+@dataclass(frozen=True)
+class SiteSubsetObjectiveResult:
+    """
+    The best `site_count`-site subset of the unique diagnostic sites for ONE
+    objective.
+
+    `best_score` is the quantity the search MINIMISED, unchanged:
+
+    * gap: the maximum (worst-case) similarity between the reference states and
+      any comparison sequence. The similarity gap is `1 - best_score`, the same
+      relation `core.compute_metrics` defines.
+    * average: the mean similarity over the comparison sequences.
+
+    `combinations_evaluated` is counted by the loop itself; it equals
+    `combinations_total` (`C(n, k)`) for every completed search because nothing
+    is pruned or capped.
+    """
+
+    objective: str
+    site_count: int
+    candidate_site_count: int
+    combinations_total: int
+    combinations_evaluated: int
+    best_sites: tuple[int, ...]
+    best_score: float
+
+    @property
+    def label(self) -> str:
+        return f"{OBJECTIVE_LABEL_PREFIX[self.objective]}{self.site_count}"
+
+
+@dataclass(frozen=True)
+class SiteSubsetSearchResult:
+    """What a refinement computed. An objective that was not requested is None."""
+
+    gap: SiteSubsetObjectiveResult | None
+    average: SiteSubsetObjectiveResult | None
+    candidate_site_count: int
+    comparison_sequence_count: int
+
+    @property
+    def objectives(self) -> list[SiteSubsetObjectiveResult]:
+        return [result for result in (self.gap, self.average) if result is not None]
+
+
 @dataclass(frozen=True)
 class PunishmentEvent:
     sequence_id: str
@@ -80,3 +134,5 @@ class PipelineResult:
     xlsx_output_path: Path
     dmc: DMCResult
     consensus_txt_output_path: Path | None = None
+    #: The reference sequence the run used (the first focal header).
+    ref_id: str | None = None

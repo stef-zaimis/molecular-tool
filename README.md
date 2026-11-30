@@ -20,7 +20,11 @@ decisions and open questions.
 - Reads and validates aligned FASTA files
 - Identifies focal-set fixed sites and filters globally conserved ones
 - Reports n-site diagnostic characters, with a resumable search
-- Searches 5-site combinations for similarity optimisation
+- Optional refinement: exhaustive Gap (worst-case similarity) and Average
+  similarity optimisation over k-site subsets of the diagnostic sites, with k
+  chosen per objective. In the desktop app this is a separate, user-started
+  stage after the primary diagnosis, written to its own files; the legacy
+  Tkinter app still runs the 5-site search inline
 - Focal-only punishment/anomaly scoring and focal consensus generation
 - Exports a text report and a formatted Excel workbook
 - Persistent projects: linked FASTA sources with live status, and saved focal

@@ -47,6 +47,7 @@ const started = (runToken: string): AppAction => ({
   runToken,
   startedAt: 0,
   inputKey: 'key',
+  refinementKey: 'refinement-key',
 });
 
 describe('Stop', () => {

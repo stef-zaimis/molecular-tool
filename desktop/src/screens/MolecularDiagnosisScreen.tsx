@@ -6,6 +6,7 @@ import { Checkbox, NumberSpinner, TextField } from '../components/controls/Contr
 import { MinusCircleIcon, PlusCircleIcon } from '../components/icons/Icons';
 import { NoticeBar } from '../components/controls/NoticeBar';
 import { DiagnosisRunPanel } from '../components/analysis/DiagnosisRunPanel';
+import { RefinementPanel } from '../components/analysis/RefinementPanel';
 import { useProject } from '../app/state/ProjectContext';
 import { desktop } from '../app/desktopApi';
 import { HELP_TEXT } from '../copy/helpText';
@@ -161,6 +162,10 @@ export function MolecularDiagnosisScreen(): JSX.Element {
     runDiagnosis,
     stopDiagnosis,
     continuationCurrent,
+    refineGate,
+    refineDiagnosis,
+    stopRefinement,
+    refinementCurrent,
   } = useProject();
 
   const config = state.molecularDiagnosis;
@@ -651,6 +656,31 @@ export function MolecularDiagnosisScreen(): JSX.Element {
           onDismissContinuation={() => dispatch({ type: 'dismissContinuation' })}
           onReveal={(filePath) => void desktop().shell.showItemInFolder(filePath)}
         />
+
+        {/*
+          Stage 2. Only alongside a primary result, and only ever started by
+          its own button: nothing here runs on its own.
+        */}
+        {state.diagnosisRun.status === 'succeeded' && (
+          <RefinementPanel
+            primary={state.diagnosisRun.result}
+            settings={state.refinementSettings}
+            refinement={state.diagnosisRefinement}
+            gate={refineGate}
+            inputsCurrent={refinementCurrent}
+            continueFromSize={
+              state.diagnosisRun.pendingContinuation && continuationCurrent
+                ? state.diagnosisRun.pendingContinuation.startCombinationLength
+                : null
+            }
+            onSettingChange={(objective, patch) =>
+              dispatch({ type: 'setRefinementObjective', objective, patch })
+            }
+            onRefine={() => void refineDiagnosis()}
+            onStop={() => void stopRefinement()}
+            onReveal={(filePath) => void desktop().shell.showItemInFolder(filePath)}
+          />
+        )}
       </div>
 
       {state.notice && (

@@ -48,6 +48,8 @@ __all__ = [
     "STAGE_FINISHING",
     "STAGE_FIVE_SITE",
     "STAGE_LOADING_ALIGNMENT",
+    "STAGE_SITE_OPTIMISATION",
+    "STAGE_WRITING_REFINEMENT",
     "STAGE_STARTING",
     "STAGE_VALIDATING_FOCAL",
     "STAGE_VERIFYING_SOURCES",
@@ -78,6 +80,12 @@ STAGE_WRITING_REPORT = "writing_report"
 STAGE_WRITING_CONSENSUS = "writing_consensus"
 STAGE_WRITING_WORKBOOK = "writing_workbook"
 STAGE_FINISHING = "finishing"
+#: Stage 2 (refinement): the Gap / Average similarity site-subset search. Its
+#: progress `detail` names the objective(s) and site count, e.g. "gap:3",
+#: "average:8" or "gap+average:5" when one traversal serves both.
+STAGE_SITE_OPTIMISATION = "site_optimisation"
+#: Stage 2: writing the refinement report and workbook.
+STAGE_WRITING_REFINEMENT = "writing_refinement"
 
 PROGRESS_STAGES: tuple[str, ...] = (
     STAGE_STARTING,
@@ -92,6 +100,8 @@ PROGRESS_STAGES: tuple[str, ...] = (
     STAGE_WRITING_CONSENSUS,
     STAGE_WRITING_WORKBOOK,
     STAGE_FINISHING,
+    STAGE_SITE_OPTIMISATION,
+    STAGE_WRITING_REFINEMENT,
 )
 
 

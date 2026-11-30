@@ -29,10 +29,27 @@ const STAGE_LABELS: Record<DiagnosisProgressStage, string> = {
   writing_consensus: 'writing consensus report',
   writing_workbook: 'writing comparison workbook',
   finishing: 'preparing output files',
+  site_optimisation: 'site optimisation',
+  writing_refinement: 'writing refinement report',
 };
 
+/**
+ * "gap+average:5" -> "Gap + Average similarity, 5 sites".
+ *
+ * The refinement's progress detail names the objective(s) one traversal is
+ * computing and its site count; this is only its wording.
+ */
+function describeOptimisation(detail: string): string {
+  const [names, count] = detail.split(':');
+  const words = names
+    .split('+')
+    .map((name) => (name === 'gap' ? 'Gap' : name === 'average' ? 'Average similarity' : name))
+    .join(' + ');
+  return count ? `${words}, ${count} sites` : words;
+}
+
 /** `01:23`, or `1:02:03` once a run passes an hour. */
-function formatElapsed(ms: number): string {
+export function formatElapsed(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
   const seconds = String(total % 60).padStart(2, '0');
   const minutes = Math.floor(total / 60) % 60;
@@ -47,11 +64,18 @@ function formatElapsed(ms: number): string {
  * Formatting lives here rather than in Python because it is wording, and the
  * numbers arrive as numbers. A stage with nothing to count is just its label.
  */
-function describeProgress(progress: DiagnosisProgress | null): string {
+export function describeProgress(progress: DiagnosisProgress | null): string {
   if (!progress) return 'starting';
 
   const label = STAGE_LABELS[progress.stage];
   const { current, total, detail, stage } = progress;
+
+  if (stage === 'site_optimisation' && detail) {
+    const what = describeOptimisation(detail);
+    return total !== null && current !== null
+      ? `${what} — ${current.toLocaleString()} / ${total.toLocaleString()}`
+      : what;
+  }
 
   if (stage === 'dmc_search' && detail) {
     const size = `${label}, size ${detail}`;
@@ -74,7 +98,7 @@ function describeProgress(progress: DiagnosisProgress | null): string {
  * stage that reports nothing is exactly when the user most needs to see that
  * the app is still alive.
  */
-function useElapsed(since: number | null): number {
+export function useElapsed(since: number | null): number {
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -111,7 +135,7 @@ interface DiagnosisRunPanelProps {
   readonly onReveal: (filePath: string) => void;
 }
 
-function fileName(filePath: string): string {
+export function fileName(filePath: string): string {
   const parts = filePath.split(/[\\/]/);
   return parts[parts.length - 1] || filePath;
 }
@@ -219,6 +243,8 @@ export function DiagnosisRunPanel({
 
       {run.status === 'succeeded' && (
         <div className="run-panel__result" role="status">
+          {/* Named, so the refinement below can never be mistaken for it. */}
+          <p className="run-panel__section-label">Primary diagnosis</p>
           <p className="run-panel__headline">
             {summarise(run.result.dmc.combinationsByLength)} · {run.result.dmc.uniqueSites.length}{' '}
             unique diagnostic sites · stopped at size {run.result.dmc.stoppedAtLength}
